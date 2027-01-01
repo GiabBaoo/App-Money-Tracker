@@ -1,11 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:csv/csv.dart';
 import 'package:excel/excel.dart';
 import 'package:file_saver/file_saver.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pdf/pdf.dart';
@@ -16,6 +16,7 @@ import 'package:printing/printing.dart';
 import '../models/financial_report.dart';
 import '../models/transaction_model.dart';
 import 'firestore_service.dart';
+import 'report_pdf_exporter.dart';
 
 class ReportExportService {
   static const List<int> utf8Bom = [0xEF, 0xBB, 0xBF];
@@ -636,6 +637,23 @@ class ReportExportService {
       throw Exception('Không thể tạo file Excel.');
     }
     return Uint8List.fromList(bytes);
+  }
+
+  /// Xuất [FinancialReport] ra bytes PDF (.pdf) chuẩn hóa, hoạt động hoàn toàn offline
+  /// bằng bộ font Noto Sans được bundle trong `assets/fonts/`.
+  ///
+  /// Trả về `Future<Uint8List>` vì nạp TTF từ Flutter [AssetBundle] và `pw.Document.save()`
+  /// đều là tác vụ bất đồng bộ. Giữ nguyên [buildPdfBytes] cho luồng legacy hiện tại.
+  Future<Uint8List> buildReportPdfBytes(
+    FinancialReport report, {
+    String? locale,
+    AssetBundle? assetBundle,
+  }) {
+    return ReportPdfExporter.buildReportPdfBytes(
+      report,
+      locale: locale,
+      assetBundle: assetBundle,
+    );
   }
 
   static void _writeTitle(
