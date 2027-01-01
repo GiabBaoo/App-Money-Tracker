@@ -18,6 +18,75 @@ import '../models/transaction_model.dart';
 import 'firestore_service.dart';
 import 'report_pdf_exporter.dart';
 
+/// 4 định dạng xuất báo cáo tài chính chuẩn hóa từ [FinancialReport].
+enum ReportExportFormat {
+  pdf(
+    label: 'PDF',
+    extension: 'pdf',
+    mimeTypeString: 'application/pdf',
+    fileSaverMimeType: MimeType.pdf,
+  ),
+  excel(
+    label: 'Excel',
+    extension: 'xlsx',
+    mimeTypeString:
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    fileSaverMimeType: MimeType.microsoftExcel,
+  ),
+  csv(
+    label: 'CSV',
+    extension: 'csv',
+    mimeTypeString: 'text/csv',
+    fileSaverMimeType: MimeType.csv,
+  ),
+  json(
+    label: 'JSON',
+    extension: 'json',
+    mimeTypeString: 'application/json',
+    fileSaverMimeType: MimeType.json,
+  );
+
+  const ReportExportFormat({
+    required this.label,
+    required this.extension,
+    required this.mimeTypeString,
+    required this.fileSaverMimeType,
+  });
+
+  final String label;
+  final String extension;
+  final String mimeTypeString;
+  final MimeType fileSaverMimeType;
+
+  /// Ánh xạ linh hoạt từ chuỗi định dạng (VD: `'PDF'`, `'Excel'`, `'xlsx'`, `'CSV'`, `'JSON'`).
+  static ReportExportFormat fromString(String raw) {
+    switch (raw.trim().toLowerCase()) {
+      case 'pdf':
+        return ReportExportFormat.pdf;
+      case 'excel':
+      case 'xlsx':
+        return ReportExportFormat.excel;
+      case 'csv':
+        return ReportExportFormat.csv;
+      case 'json':
+        return ReportExportFormat.json;
+      default:
+        throw UnsupportedError('Định dạng xuất báo cáo không được hỗ trợ: $raw');
+    }
+  }
+}
+
+/// Người dùng đã chủ động hủy hộp thoại lưu tệp.
+class ReportExportCancelledException implements Exception {
+  final String message;
+  const ReportExportCancelledException([
+    this.message = 'Bạn đã hủy chọn thư mục lưu file.',
+  ]);
+
+  @override
+  String toString() => message;
+}
+
 class ReportExportService {
   static const List<int> utf8Bom = [0xEF, 0xBB, 0xBF];
   static const JsonEncoder _jsonPrettyEncoder = JsonEncoder.withIndent('  ');
@@ -654,6 +723,92 @@ class ReportExportService {
       locale: locale,
       assetBundle: assetBundle,
     );
+  }
+
+  /// Tạo bytes cho định dạng chuẩn [format] từ CÙNG MỘT instance [FinancialReport].
+  Future<Uint8List> buildReportBytes(
+    FinancialReport report, {
+    required ReportExportFormat format,
+    String? locale,
+    AssetBundle? assetBundle,
+  }) async {
+    switch (format) {
+      case ReportExportFormat.pdf:
+        return buildReportPdfBytes(
+          report,
+          locale: locale,
+          assetBundle: assetBundle,
+        );
+      case ReportExportFormat.excel:
+        return buildReportExcelBytes(report);
+      case ReportExportFormat.csv:
+        return buildCsvBytes(report);
+      case ReportExportFormat.json:
+        return buildJsonBytes(report);
+    }
+  }
+
+  /// Sinh tên tệp an toàn trên Windows/Android/iOS và nhất quán giữa 4 định dạng của cùng kỳ.
+  String buildCanonicalFileName({
+    required ReportExportFormat format,
+    required DateTime start,
+    required DateTime end,
+  }) {
+    final startStr = DateFormat('dd_MM_yyyy').format(start);
+    final endStr = DateFormat('dd_MM_yyyy').format(end);
+    return 'report_${startStr}_to_$endStr.${format.extension}';
+  }
+
+  /// Lưu bytes báo cáo chuẩn với đúng extension và MIME type cho cả 4 định dạng.
+  /// Giữ nguyên [saveToDeviceDownloads] cho caller legacy.
+  Future<String> saveReportFile({
+    required Uint8List bytes,
+    required String fileName,
+    required ReportExportFormat format,
+  }) async {
+    final suffix = '.${format.extension}';
+    final safeFileName = fileName
+        .replaceAll(RegExp(r'[<>:"/\\|?*]'), '_')
+        .trim();
+    final normalizedName = safeFileName.toLowerCase().endsWith(suffix)
+        ? safeFileName
+        : '$safeFileName$suffix';
+
+    if (Platform.isAndroid) {
+      final hasPermission = await _ensureAndroidDownloadPermission();
+      if (!hasPermission) {
+        throw Exception(
+          'Chưa có quyền lưu vào bộ nhớ máy. '
+          'Hãy cấp quyền "Quản lý tất cả tệp" cho ứng dụng rồi thử lại.',
+        );
+      }
+
+      const downloadPath = '/storage/emulated/0/Download';
+      final dir = Directory(downloadPath);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+
+      final outFile = File('$downloadPath/$normalizedName');
+      await outFile.writeAsBytes(bytes, flush: true);
+      return outFile.path;
+    }
+
+    final baseName = normalizedName.substring(
+      0,
+      normalizedName.length - suffix.length,
+    );
+    final result = await FileSaver.instance.saveFile(
+      name: baseName,
+      bytes: bytes,
+      fileExtension: format.extension,
+      mimeType: format.fileSaverMimeType,
+    );
+
+    if (result.isEmpty) {
+      throw const ReportExportCancelledException();
+    }
+    return result;
   }
 
   static void _writeTitle(

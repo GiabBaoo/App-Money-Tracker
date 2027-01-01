@@ -66,17 +66,7 @@ class MonoBottomSheetContainer extends StatelessWidget {
       decoration: BoxDecoration(
         color: bgColor,
         borderRadius: AppRadius.bottomSheet,
-        border: Border(
-          top: BorderSide(color: topBorderColor, width: 1.2),
-          left: BorderSide(
-            color: topBorderColor.withValues(alpha: 0.4),
-            width: 0.6,
-          ),
-          right: BorderSide(
-            color: topBorderColor.withValues(alpha: 0.4),
-            width: 0.6,
-          ),
-        ),
+        border: Border.all(color: topBorderColor, width: 0.9),
         boxShadow: AppShadows.modal(isDark),
       ),
       child: SafeArea(
