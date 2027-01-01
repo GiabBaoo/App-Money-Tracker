@@ -350,7 +350,10 @@ void main() {
         );
         const deletedDepositAmount = 100000.0;
         final revertedGoalAmount = FinancePrecision.roundCurrency(
-          (goal.currentAmount - deletedDepositAmount).clamp(0.0, double.infinity),
+          (goal.currentAmount - deletedDepositAmount).clamp(
+            0.0,
+            double.infinity,
+          ),
         );
         expect(revertedGoalAmount, equals(400000.0));
       },
@@ -424,10 +427,10 @@ void main() {
         expect(walletOnA.updatedAt.isAfter(walletInit.updatedAt), isTrue);
 
         // Machine B nhận transaction mới từ Firestore -> tái tính toán số dư từ initialBalance + income - expense (bỏ qua isDeleted)
-        final convergedBalanceOnB = _computeLedgerDerivedBalance(
-          walletInit,
-          [txExpense, txDeleted],
-        );
+        final convergedBalanceOnB = _computeLedgerDerivedBalance(walletInit, [
+          txExpense,
+          txDeleted,
+        ]);
         expect(convergedBalanceOnB, equals(880000.0));
 
         // Kiểm tra sync_metadata trong LedgerReconciliationService dùng đúng cột entityName (không dùng tableName)
@@ -436,7 +439,9 @@ void main() {
         ).readAsStringSync();
         expect(reconcileSrc.contains('entityName = ?'), isTrue);
         expect(
-          RegExp(r'sync_metadata[\s\S]{0,120}tableName\s*=').hasMatch(reconcileSrc),
+          RegExp(
+            r'sync_metadata[\s\S]{0,120}tableName\s*=',
+          ).hasMatch(reconcileSrc),
           isFalse,
         );
 

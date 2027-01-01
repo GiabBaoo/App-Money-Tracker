@@ -4,6 +4,7 @@ import '../data/repositories/transaction_repository.dart';
 import '../data/repositories/budget_repository.dart';
 import '../data/repositories/wallet_repository.dart';
 import '../models/transaction_model.dart';
+import 'financial_calculation_service.dart';
 import '../models/goal_model.dart';
 import '../utils/currency_format_utils.dart';
 
@@ -254,7 +255,7 @@ class FinancialAdvisorService {
 
     // Lấy tất cả giao dịch trong tháng hiện tại
     final startOfMonth = DateTime(now.year, now.month, 1);
-    final allTx = await _txRepo.getAllTransactions();
+    final allTx = FinancialCalculationService.operationalOnly(await _txRepo.getAllTransactions());
     final thisMonthTx = allTx
         .where(
           (tx) => tx.date.isAfter(
@@ -349,7 +350,7 @@ class FinancialAdvisorService {
     final daysRemaining = daysInMonth - daysPassed;
 
     final startOfMonth = DateTime(now.year, now.month, 1);
-    final allTx = await _txRepo.getAllTransactions();
+    final allTx = FinancialCalculationService.operationalOnly(await _txRepo.getAllTransactions());
     final thisMonthTx = allTx
         .where(
           (tx) => tx.date.isAfter(
@@ -424,7 +425,7 @@ class FinancialAdvisorService {
   Future<LatteFactorResult> analyzeLatteFactor() async {
     final now = DateTime.now();
     final startOfMonth = DateTime(now.year, now.month, 1);
-    final allTx = await _txRepo.getAllTransactions();
+    final allTx = FinancialCalculationService.operationalOnly(await _txRepo.getAllTransactions());
 
     // Các khoản tiêu vặt: <= 70.000đ thuộc các danh mục dễ phát sinh tiêu vặt
     final snackCategories = {'Ăn uống', 'Giải trí', 'Mua sắm', 'Chi khác'};
@@ -711,7 +712,7 @@ class FinancialAdvisorService {
       periodText = 'tháng này';
     }
 
-    final allTx = await _txRepo.getAllTransactions();
+    final allTx = FinancialCalculationService.operationalOnly(await _txRepo.getAllTransactions());
 
     // 2. Lọc theo khoảng thời gian chuẩn xác
     var filtered = allTx.where((tx) {
@@ -880,7 +881,7 @@ class FinancialAdvisorService {
   Future<SpendingTrendResult> analyzeSpendingTrends({
     String period = 'week',
   }) async {
-    final allTx = await _txRepo.getAllTransactions();
+    final allTx = FinancialCalculationService.operationalOnly(await _txRepo.getAllTransactions());
     final now = DateTime.now();
 
     final isMonth =
@@ -985,7 +986,7 @@ class FinancialAdvisorService {
   /// 7. ĐIỂM SỨC KHỎE TÀI CHÍNH TOÀN DIỆN (Financial Health Score 0-100)
   /// ════════════════════════════════════════════════════════════════════════════
   Future<FinancialHealthScoreResult> calculateFinancialHealthScore() async {
-    final allTx = await _txRepo.getAllTransactions();
+    final allTx = FinancialCalculationService.operationalOnly(await _txRepo.getAllTransactions());
     final budgets = await _budgetRepo.getBudgetsWithSpent();
     final wallets = await _walletRepo.getWallets();
 
@@ -1232,7 +1233,7 @@ class FinancialAdvisorService {
   /// 8. PHÁT HIỆN GIAO DỊCH ĐỊNH KỲ (Recurring Transaction Detection)
   /// ════════════════════════════════════════════════════════════════════════════
   Future<RecurringDetectionResult> detectRecurringTransactions() async {
-    final allTx = await _txRepo.getAllTransactions();
+    final allTx = FinancialCalculationService.operationalOnly(await _txRepo.getAllTransactions());
     final now = DateTime.now();
     final ninetyDaysAgo = now.subtract(const Duration(days: 90));
     final expenseTx = allTx

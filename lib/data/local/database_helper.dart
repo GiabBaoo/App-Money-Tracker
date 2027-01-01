@@ -66,6 +66,9 @@ class DatabaseHelper {
             'CREATE INDEX IF NOT EXISTS idx_transactions_uid_updated ON transactions(uid, updatedAt DESC)',
           );
           await db.execute(
+            'CREATE INDEX IF NOT EXISTS idx_transactions_habit_lookup ON transactions(uid, isDeleted, date DESC)',
+          );
+          await db.execute(
             'CREATE INDEX IF NOT EXISTS idx_wallets_uid_updated ON wallets(uid, updatedAt DESC)',
           );
         } catch (e) {
@@ -115,6 +118,9 @@ class DatabaseHelper {
     await db.execute('CREATE INDEX idx_transactions_uid ON transactions(uid)');
     await db.execute(
       'CREATE INDEX idx_transactions_date ON transactions(uid, date DESC)',
+    );
+    await db.execute(
+      'CREATE INDEX idx_transactions_habit_lookup ON transactions(uid, isDeleted, date DESC)',
     );
     await db.execute(
       'CREATE INDEX idx_transactions_sync ON transactions(syncStatus)',

@@ -12,7 +12,8 @@ void main() {
   group(
     'Time Filter Preset Logic Tests (Month-to-Date, Today, 7 Days, 30 Days, Last Month)',
     () {
-      final now = DateTime.now();
+      // Fixed mid-month reference date so txToday and txFirstDayOfMonth stay on distinct days.
+      final now = DateTime(2026, 5, 15, 14, 0);
 
       final txToday = TransactionModel(
         id: 'tx_today',

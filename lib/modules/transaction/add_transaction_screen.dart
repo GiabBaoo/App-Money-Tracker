@@ -32,8 +32,7 @@ import '../../services/category_style_service.dart';
 import '../../services/language_service.dart';
 import 'category_screen.dart';
 import 'widgets/fintech_keypad.dart';
-import '../../data/repositories/transaction_repository.dart';
-import '../../services/frequent_amount_service.dart';
+import '../../services/habit_suggestion_service.dart';
 import 'widgets/category_keyword_suggestions.dart';
 
 /// Màn hình Thêm Giao Dịch Thu / Chi thế hệ mới
@@ -48,12 +47,15 @@ class AddTransactionScreen extends ConsumerStatefulWidget {
   final Map<String, dynamic>? initialData;
   final DateTime? initialDate;
   final bool? initialIsIncome;
+  @visibleForTesting
+  final List<WalletModel>? debugInitialWallets;
 
   const AddTransactionScreen({
     super.key,
     this.initialData,
     this.initialDate,
     this.initialIsIncome,
+    this.debugInitialWallets,
   });
 
   @override
@@ -77,9 +79,29 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
   final ValueNotifier<bool> _isHabitAutofilledNotifier = ValueNotifier<bool>(
     false,
   );
+  final ValueNotifier<List<double>> _habitPopularAmountsNotifier =
+      ValueNotifier<List<double>>(const []);
+  final ValueNotifier<List<String>> _habitNoteSuggestionsNotifier =
+      ValueNotifier<List<String>>(const []);
   Timer? _debounceHabitAutofillTimer;
+  Timer? _debounceNoteHabitTimer;
+  int _habitRequestSeq = 0;
+  String _lastEvaluatedNoteText = '';
+  bool _isApplyingHabitAutofill = false;
+
+  // Cờ bảo vệ thao tác thủ công của người dùng (Dirty-field tracking)
+  bool isWalletManuallySet = false;
+  bool isCategoryManuallySet = false;
+  bool isAmountManuallySet = false;
+  bool _isTypeManuallySet = false;
+  bool _isNoteManuallySet = false;
+
   String? _autoFilledCategory;
   String? _autoFilledDescription;
+  String? _autoFilledWalletId;
+  String? _autoFilledAmountRaw;
+  bool? _autoFilledIsIncome;
+  WalletModel? _defaultWallet;
   bool get _isManualEntry => widget.initialData == null;
 
   bool isIncome = false; // Mặc định là Khoản Chi
@@ -236,10 +258,12 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
       selectedCategoryIcon = CategoryUtils.getCategoryIcon(
         selectedCategoryName,
       );
-      if (!isIncome) {
+      unawaited(HabitSuggestionService.active.preload(forceRefresh: true));
+      if (!isIncome && widget.debugInitialWallets == null) {
         _tryAutoFetchLocation();
       }
     }
+    _descriptionController.addListener(_onNoteTextChanged);
     CategoryStyleService.instance.addListener(_onCategoryStyleChanged);
   }
 
@@ -257,20 +281,47 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
   @override
   void dispose() {
     CategoryStyleService.instance.removeListener(_onCategoryStyleChanged);
+    _descriptionController.removeListener(_onNoteTextChanged);
     _debounceHabitAutofillTimer?.cancel();
+    _debounceNoteHabitTimer?.cancel();
     _amountRawNotifier.dispose();
     _isTypingNoteNotifier.dispose();
     _isKeypadCollapsedNotifier.dispose();
     _isHabitAutofilledNotifier.dispose();
+    _habitPopularAmountsNotifier.dispose();
+    _habitNoteSuggestionsNotifier.dispose();
     _scrollController.dispose();
     _descriptionController.dispose();
     _noteFocusNode.dispose();
     super.dispose();
   }
 
+  String? _resolveCurrentUid() {
+    try {
+      return FirebaseAuth.instance.currentUser?.uid ?? AuthService().currentUid;
+    } catch (_) {
+      return AuthService().currentUid;
+    }
+  }
+
   Future<void> _loadWallets() async {
-    final uid =
-        FirebaseAuth.instance.currentUser?.uid ?? AuthService().currentUid;
+    if (widget.debugInitialWallets != null) {
+      final wallets = widget.debugInitialWallets!;
+      if (mounted) {
+        setState(() {
+          _wallets = wallets;
+          _defaultWallet = wallets.isNotEmpty
+              ? wallets.firstWhere(
+                  (w) => w.isDefault,
+                  orElse: () => wallets.first,
+                )
+              : null;
+          _selectedWallet = _defaultWallet;
+        });
+      }
+      return;
+    }
+    final uid = _resolveCurrentUid();
     if (uid != null) {
 
       await _walletRepo.ensureDefaultWalletExists(uid);
@@ -278,6 +329,12 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
       if (mounted) {
         setState(() {
           _wallets = wallets;
+          _defaultWallet = wallets.isNotEmpty
+              ? wallets.firstWhere(
+                  (w) => w.isDefault,
+                  orElse: () => wallets.first,
+                )
+              : null;
           WalletModel? targetWallet;
           if (widget.initialData?['walletName'] != null && wallets.isNotEmpty) {
             final wName = widget.initialData!['walletName']
@@ -289,104 +346,320 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
             if (matched.isNotEmpty) {
               targetWallet = matched.first;
             }
+          } else if (!isWalletManuallySet &&
+              _autoFilledWalletId != null &&
+              wallets.isNotEmpty) {
+            final matched = wallets.where((w) => w.id == _autoFilledWalletId);
+            if (matched.isNotEmpty) {
+              targetWallet = matched.first;
+            }
           }
-          _selectedWallet =
-              targetWallet ??
-              (wallets.isNotEmpty
-                  ? wallets.firstWhere(
-                      (w) => w.isDefault,
-                      orElse: () => wallets.first,
-                    )
-                  : null);
+          if (!isWalletManuallySet || _selectedWallet == null) {
+            _selectedWallet = targetWallet ?? _defaultWallet;
+          }
         });
       }
     }
   }
 
+  String? get _lockedTypeFilter =>
+      (_isTypeManuallySet || isCategoryManuallySet)
+          ? (isIncome ? 'income' : 'expense')
+          : null;
+
+  void _onNoteTextChanged() {
+    final currentText = _descriptionController.text;
+    if (currentText == _lastEvaluatedNoteText) return;
+    _lastEvaluatedNoteText = currentText;
+
+    if (_isApplyingHabitAutofill || !_isManualEntry) return;
+
+    _debounceNoteHabitTimer?.cancel();
+    final reqId = ++_habitRequestSeq;
+    final trimmed = currentText.trim();
+    _isNoteManuallySet = trimmed.isNotEmpty;
+    _autoFilledDescription = null;
+
+    if (HabitSuggestionService.normalizeNote(trimmed).length < 2) {
+      _habitNoteSuggestionsNotifier.value = const [];
+      if (trimmed.isEmpty) {
+        _revertAutoFilledFields(revertAmount: true, revertNote: false);
+      } else {
+        _revertAutoFilledFields(revertAmount: true, revertNote: false);
+      }
+      return;
+    }
+
+    _debounceNoteHabitTimer = Timer(
+      HabitSuggestionService.debounceDuration,
+      () => _evaluateHabitFromNote(trimmed, reqId),
+    );
+  }
+
+  Future<void> _evaluateHabitFromNote(String noteText, int reqId) async {
+    if (!mounted || !_isManualEntry) return;
+    final suggestion = await HabitSuggestionService.active.suggestByNote(
+      noteText,
+      currentTime: _selectedTime,
+      typeFilter: _lockedTypeFilter,
+    );
+    if (!mounted || reqId != _habitRequestSeq) return;
+
+    if (suggestion == null) {
+      _habitNoteSuggestionsNotifier.value = const [];
+      _revertAutoFilledFields(revertAmount: true, revertNote: false);
+      return;
+    }
+
+    _applyHabitSuggestion(suggestion, fromNoteInput: true, rawNote: noteText);
+  }
+
   void _onAmountChanged(String rawText) {
     _debounceHabitAutofillTimer?.cancel();
 
-    if (!_isManualEntry) return;
+    if (!_isManualEntry || _isApplyingHabitAutofill) return;
+
+    // Nếu user đã tự gõ ghi chú thì ưu tiên gợi ý theo ghi chú, không cho số tiền ghi đè ngược
+    if (_isNoteManuallySet) return;
 
     final cleanDigits = rawText.replaceAll(RegExp(r'[^0-9]'), '');
+    final reqId = ++_habitRequestSeq;
     if (cleanDigits.isEmpty) {
-      if (_isHabitAutofilledNotifier.value) {
-        if (selectedCategoryName == _autoFilledCategory) {
-          setState(() {
-            selectedCategoryName = isIncome ? 'Tiền lương' : 'Ăn uống';
-            selectedCategoryIcon = CategoryUtils.getCategoryIcon(
-              selectedCategoryName,
-            );
-          });
-        }
-        if (_descriptionController.text == _autoFilledDescription) {
-          _descriptionController.clear();
-        }
-        _isHabitAutofilledNotifier.value = false;
-        _autoFilledCategory = null;
-        _autoFilledDescription = null;
-      }
+      _habitNoteSuggestionsNotifier.value = const [];
+      _revertAutoFilledFields(revertAmount: false, revertNote: true);
       return;
     }
 
     final amount = double.tryParse(cleanDigits) ?? 0.0;
     if (amount <= 0) return;
 
-    _debounceHabitAutofillTimer = Timer(const Duration(milliseconds: 280), () {
-      if (!mounted) return;
-      final pattern = FrequentAmountService.findRecurringPattern(
-        transactions: TransactionRepository().latestTransactions,
-        isIncome: isIncome,
-        amount: amount,
-        minOccurrences: 2,
-      );
+    _debounceHabitAutofillTimer = Timer(
+      HabitSuggestionService.debounceDuration,
+      () async {
+        if (!mounted) return;
+        final suggestion = await HabitSuggestionService.active
+            .suggestByAmount(
+              amount,
+              currentTime: _selectedTime,
+              typeFilter: _lockedTypeFilter,
+              minOccurrences: 2,
+            );
+        if (!mounted || reqId != _habitRequestSeq) return;
 
-      if (pattern != null) {
-        setState(() {
-          selectedCategoryName = pattern.category;
-          selectedCategoryIcon = CategoryUtils.getCategoryIcon(
-            pattern.category,
-          );
-        });
-        if (pattern.description.isNotEmpty) {
-          _descriptionController.text = pattern.description;
-        } else if (_descriptionController.text == _autoFilledDescription) {
-          _descriptionController.clear();
+        if (suggestion == null) {
+          _habitNoteSuggestionsNotifier.value = const [];
+          _revertAutoFilledFields(revertAmount: false, revertNote: true);
+          return;
         }
-        _autoFilledCategory = pattern.category;
-        _autoFilledDescription = pattern.description;
-        _isHabitAutofilledNotifier.value = true;
-        HapticFeedback.selectionClick();
-      } else {
-        if (_isHabitAutofilledNotifier.value) {
-          if (selectedCategoryName == _autoFilledCategory) {
-            setState(() {
-              selectedCategoryName = isIncome ? 'Tiền lương' : 'Ăn uống';
-              selectedCategoryIcon = CategoryUtils.getCategoryIcon(
-                selectedCategoryName,
-              );
-            });
-          }
-          if (_descriptionController.text == _autoFilledDescription) {
-            _descriptionController.clear();
-          }
-          _isHabitAutofilledNotifier.value = false;
-          _autoFilledCategory = null;
-          _autoFilledDescription = null;
-        }
+
+        _applyHabitSuggestion(
+          suggestion,
+          fromNoteInput: false,
+          rawNote: _descriptionController.text.trim(),
+        );
+      },
+    );
+  }
+
+  void _applyHabitSuggestion(
+    HabitSuggestion suggestion, {
+    required bool fromNoteInput,
+    required String rawNote,
+  }) {
+    bool needsSetState = false;
+    bool appliedAny = false;
+
+    // 1. Tự động điền loại giao dịch (type) nếu chưa bị khóa tay
+    if (!_isTypeManuallySet && !isCategoryManuallySet) {
+      final targetIncome = suggestion.type == 'income';
+      if (isIncome != targetIncome) {
+        isIncome = targetIncome;
+        needsSetState = true;
       }
-    });
+      _autoFilledIsIncome = targetIncome;
+      appliedAny = true;
+    }
+
+    // 2. Tự động điền danh mục (categoryId) nếu user chưa chọn tay
+    if (!isCategoryManuallySet &&
+        suggestion.type == (isIncome ? 'income' : 'expense')) {
+      final targetIcon = CategoryUtils.getCategoryIcon(
+        suggestion.categoryId,
+        fallbackCode: suggestion.categoryIconCode,
+      );
+      if (selectedCategoryName != suggestion.categoryId ||
+          selectedCategoryIcon.codePoint != targetIcon.codePoint) {
+        selectedCategoryName = suggestion.categoryId;
+        selectedCategoryIcon = targetIcon;
+        needsSetState = true;
+      }
+      _autoFilledCategory = suggestion.categoryId;
+      appliedAny = true;
+    }
+
+    // 3. Tự động điền ví (walletId) nếu user chưa chọn tay
+    if (!isWalletManuallySet && suggestion.walletId.isNotEmpty) {
+      if (_wallets.isNotEmpty) {
+        final matched = _wallets.where((w) => w.id == suggestion.walletId);
+        if (matched.isNotEmpty) {
+          final targetWallet = matched.first;
+          if (_selectedWallet?.id != targetWallet.id) {
+            _selectedWallet = targetWallet;
+            needsSetState = true;
+          }
+          _autoFilledWalletId = targetWallet.id;
+          appliedAny = true;
+        }
+      } else {
+        _autoFilledWalletId = suggestion.walletId;
+      }
+    }
+
+    // 4. Gợi ý ghi chú đầy đủ (không phá vùng composing của bộ gõ Tiếng Việt khi đang focus)
+    if (fromNoteInput) {
+      final candidates = suggestion.noteCandidates
+          .where((n) => n.trim().isNotEmpty && n.trim() != rawNote.trim())
+          .take(3)
+          .toList(growable: false);
+      _habitNoteSuggestionsNotifier.value = candidates;
+    } else if (!_isNoteManuallySet && !_noteFocusNode.hasFocus) {
+      if (suggestion.suggestedNote.isNotEmpty) {
+        _isApplyingHabitAutofill = true;
+        _descriptionController.text = suggestion.suggestedNote;
+        _lastEvaluatedNoteText = suggestion.suggestedNote;
+        _autoFilledDescription = suggestion.suggestedNote;
+        _isApplyingHabitAutofill = false;
+        appliedAny = true;
+      }
+      final extraNotes = suggestion.noteCandidates
+          .where(
+            (n) =>
+                n.trim().isNotEmpty &&
+                n.trim() != suggestion.suggestedNote.trim(),
+          )
+          .take(2)
+          .toList(growable: false);
+      _habitNoteSuggestionsNotifier.value = extraNotes;
+    }
+
+    // 5. Xử lý số tiền (tự điền nếu lặp cố định >= 70%, ngược lại hiển thị 2-3 chip phổ biến)
+    if (fromNoteInput) {
+      if (!isAmountManuallySet) {
+        if (suggestion.autoFillAmount != null &&
+            suggestion.autoFillAmount! > 0) {
+          final rawAmt = suggestion.autoFillAmount!.round().toString();
+          _isApplyingHabitAutofill = true;
+          _amountRawNotifier.value = rawAmt;
+          _autoFilledAmountRaw = rawAmt;
+          _isApplyingHabitAutofill = false;
+          _habitPopularAmountsNotifier.value = const [];
+          appliedAny = true;
+        } else {
+          if (_autoFilledAmountRaw != null &&
+              _amountRawNotifier.value == _autoFilledAmountRaw) {
+            _isApplyingHabitAutofill = true;
+            _amountRawNotifier.value = '';
+            _autoFilledAmountRaw = null;
+            _isApplyingHabitAutofill = false;
+          }
+          _habitPopularAmountsNotifier.value = suggestion.popularAmounts;
+          if (suggestion.popularAmounts.isNotEmpty) {
+            appliedAny = true;
+          }
+        }
+      } else {
+        _habitPopularAmountsNotifier.value = const [];
+      }
+    }
+
+    if (needsSetState) {
+      setState(() {});
+    }
+
+    if (appliedAny) {
+      if (!_isHabitAutofilledNotifier.value) {
+        HapticFeedback.selectionClick();
+      }
+      _isHabitAutofilledNotifier.value = true;
+    }
+  }
+
+  void _revertAutoFilledFields({
+    required bool revertAmount,
+    required bool revertNote,
+  }) {
+    bool needsSetState = false;
+
+    if (!_isTypeManuallySet &&
+        !isCategoryManuallySet &&
+        _autoFilledIsIncome != null) {
+      final defaultIncome = widget.initialIsIncome ?? false;
+      if (isIncome != defaultIncome) {
+        isIncome = defaultIncome;
+        needsSetState = true;
+      }
+      _autoFilledIsIncome = null;
+    }
+
+    if (!isCategoryManuallySet && _autoFilledCategory != null) {
+      final defaultCat = isIncome ? 'Tiền lương' : 'Ăn uống';
+      if (selectedCategoryName != defaultCat) {
+        selectedCategoryName = defaultCat;
+        selectedCategoryIcon = CategoryUtils.getCategoryIcon(defaultCat);
+        needsSetState = true;
+      }
+      _autoFilledCategory = null;
+    }
+
+    if (!isWalletManuallySet && _autoFilledWalletId != null) {
+      if (_defaultWallet != null && _selectedWallet?.id != _defaultWallet!.id) {
+        _selectedWallet = _defaultWallet;
+        needsSetState = true;
+      }
+      _autoFilledWalletId = null;
+    }
+
+    if (revertNote &&
+        !_isNoteManuallySet &&
+        _autoFilledDescription != null &&
+        _descriptionController.text == _autoFilledDescription) {
+      _isApplyingHabitAutofill = true;
+      _descriptionController.clear();
+      _lastEvaluatedNoteText = '';
+      _isApplyingHabitAutofill = false;
+      _autoFilledDescription = null;
+    }
+
+    if (revertAmount && !isAmountManuallySet) {
+      if (_autoFilledAmountRaw != null &&
+          _amountRawNotifier.value == _autoFilledAmountRaw) {
+        _isApplyingHabitAutofill = true;
+        _amountRawNotifier.value = '';
+        _isApplyingHabitAutofill = false;
+      }
+      _autoFilledAmountRaw = null;
+      _habitPopularAmountsNotifier.value = const [];
+    }
+
+    if (needsSetState) {
+      setState(() {});
+    }
+
+    if (_autoFilledCategory == null &&
+        _autoFilledWalletId == null &&
+        _autoFilledAmountRaw == null &&
+        _autoFilledDescription == null) {
+      _isHabitAutofilledNotifier.value = false;
+    }
   }
 
   void _onCategorySelected(String name, IconData icon) {
     setState(() {
       selectedCategoryName = name;
       selectedCategoryIcon = icon;
+      isCategoryManuallySet = true;
     });
-    if (selectedCategoryName != _autoFilledCategory) {
-      _isHabitAutofilledNotifier.value = false;
-      _autoFilledCategory = null;
-    }
+    _autoFilledCategory = null;
   }
 
   void _onKeypadPress(String value) {
@@ -400,6 +673,8 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
     } else {
       _amountRawNotifier.value = current + value;
     }
+    isAmountManuallySet = true;
+    _autoFilledAmountRaw = null;
     _onAmountChanged(_amountRawNotifier.value);
   }
 
@@ -409,22 +684,60 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
     if (current.isNotEmpty) {
       _amountRawNotifier.value = current.substring(0, current.length - 1);
     }
+    isAmountManuallySet = _amountRawNotifier.value.isNotEmpty;
+    _autoFilledAmountRaw = null;
     _onAmountChanged(_amountRawNotifier.value);
   }
 
   void _onKeypadClear() {
     _noteFocusNode.unfocus();
     _amountRawNotifier.value = '';
+    isAmountManuallySet = false;
+    _autoFilledAmountRaw = null;
     _isKeypadCollapsedNotifier.value = false;
     _onAmountChanged('');
   }
 
+  void _onSelectPopularAmountChip(double amount) {
+    HapticFeedback.lightImpact();
+    _noteFocusNode.unfocus();
+    isAmountManuallySet = true;
+    _autoFilledAmountRaw = null;
+    _isApplyingHabitAutofill = true;
+    _amountRawNotifier.value = amount.round().toString();
+    _isApplyingHabitAutofill = false;
+  }
+
+  void _onSelectHabitNoteChip(String fullNote) {
+    HapticFeedback.lightImpact();
+    _debounceNoteHabitTimer?.cancel();
+    _isApplyingHabitAutofill = true;
+    _descriptionController.text = fullNote;
+    _descriptionController.selection = TextSelection.fromPosition(
+      TextPosition(offset: fullNote.length),
+    );
+    _lastEvaluatedNoteText = fullNote;
+    _isNoteManuallySet = true;
+    _autoFilledDescription = null;
+    _isApplyingHabitAutofill = false;
+    final reqId = ++_habitRequestSeq;
+    unawaited(_evaluateHabitFromNote(fullNote, reqId));
+  }
+
   void _onSelectKeywordTag(String keyword) {
     HapticFeedback.lightImpact();
+    _debounceNoteHabitTimer?.cancel();
+    _isApplyingHabitAutofill = true;
     _descriptionController.text = keyword;
     _descriptionController.selection = TextSelection.fromPosition(
       TextPosition(offset: keyword.length),
     );
+    _lastEvaluatedNoteText = keyword;
+    _isNoteManuallySet = true;
+    _autoFilledDescription = null;
+    _isApplyingHabitAutofill = false;
+    final reqId = ++_habitRequestSeq;
+    unawaited(_evaluateHabitFromNote(keyword, reqId));
   }
 
   double get _currentAmountValue {
@@ -433,8 +746,7 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
   }
 
   Future<void> _handleSave() async {
-    final uid =
-        FirebaseAuth.instance.currentUser?.uid ?? AuthService().currentUid;
+    final uid = _resolveCurrentUid();
     if (uid == null) return;
 
     final amount = _currentAmountValue;
@@ -527,6 +839,7 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
 
         // Lưu vào SQLite nguyên tử
         await TransactionBalanceService().addTransactionAtomic(transaction);
+        HabitSuggestionService.active.invalidateCache();
 
         // Upload ảnh hóa đơn chạy nền (timeout 20s), xong thì cập nhật photoUrl
         if (permanentLocalPath.isNotEmpty) {
@@ -586,14 +899,37 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
 
   void _resetForm() {
     _noteFocusNode.unfocus();
+    _debounceHabitAutofillTimer?.cancel();
+    _debounceNoteHabitTimer?.cancel();
+    _habitRequestSeq++;
+    _isApplyingHabitAutofill = true;
     _amountRawNotifier.value = '';
     _descriptionController.clear();
+    _lastEvaluatedNoteText = '';
+    _isApplyingHabitAutofill = false;
+
+    isWalletManuallySet = false;
+    isCategoryManuallySet = false;
+    isAmountManuallySet = false;
+    _isTypeManuallySet = false;
+    _isNoteManuallySet = false;
+    _autoFilledCategory = null;
+    _autoFilledDescription = null;
+    _autoFilledWalletId = null;
+    _autoFilledAmountRaw = null;
+    _autoFilledIsIncome = null;
+    _isHabitAutofilledNotifier.value = false;
+    _habitPopularAmountsNotifier.value = const [];
+    _habitNoteSuggestionsNotifier.value = const [];
+
     setState(() {
       _pickedPhoto = null;
       _locationName = null;
       _latitude = null;
       _longitude = null;
       _isLocating = false;
+      isIncome = widget.initialIsIncome ?? false;
+      _selectedWallet = _defaultWallet ?? _selectedWallet;
       selectedCategoryName = isIncome ? 'Tiền lương' : 'Ăn uống';
       selectedCategoryIcon = CategoryUtils.getCategoryIcon(
         selectedCategoryName,
@@ -696,7 +1032,11 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
                           : null,
                       onTap: () {
                         HapticFeedback.lightImpact();
-                        setState(() => _selectedWallet = w);
+                        setState(() {
+                          _selectedWallet = w;
+                          isWalletManuallySet = true;
+                          _autoFilledWalletId = null;
+                        });
                         Navigator.pop(ctx);
                       },
                     ),
@@ -765,7 +1105,15 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
         child: child!,
       ),
     );
-    if (picked != null) setState(() => _selectedTime = picked);
+    if (picked != null) {
+      setState(() => _selectedTime = picked);
+      final trimmed = _descriptionController.text.trim();
+      if (_isManualEntry &&
+          HabitSuggestionService.normalizeNote(trimmed).length >= 2) {
+        final reqId = ++_habitRequestSeq;
+        unawaited(_evaluateHabitFromNote(trimmed, reqId));
+      }
+    }
   }
 
   Future<void> _pickTransactionPhotoFromSource(ImageSource source) async {
@@ -1044,6 +1392,8 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
                                       HapticFeedback.selectionClick();
                                       setState(() {
                                         isIncome = false;
+                                        _isTypeManuallySet = true;
+                                        isCategoryManuallySet = false;
                                         selectedCategoryName = 'Ăn uống';
                                         selectedCategoryIcon =
                                             CategoryUtils.getCategoryIcon(
@@ -1052,10 +1402,26 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
                                       });
                                       _isHabitAutofilledNotifier.value = false;
                                       _autoFilledCategory = null;
-                                      _autoFilledDescription = null;
-                                      _onAmountChanged(
-                                        _amountRawNotifier.value,
-                                      );
+                                      _autoFilledIsIncome = null;
+                                      final trimmed = _descriptionController
+                                          .text
+                                          .trim();
+                                      if (HabitSuggestionService.normalizeNote(
+                                            trimmed,
+                                          ).length >=
+                                          2) {
+                                        final reqId = ++_habitRequestSeq;
+                                        unawaited(
+                                          _evaluateHabitFromNote(
+                                            trimmed,
+                                            reqId,
+                                          ),
+                                        );
+                                      } else {
+                                        _onAmountChanged(
+                                          _amountRawNotifier.value,
+                                        );
+                                      }
                                     }
                                   },
                                 ),
@@ -1070,6 +1436,8 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
                                       HapticFeedback.selectionClick();
                                       setState(() {
                                         isIncome = true;
+                                        _isTypeManuallySet = true;
+                                        isCategoryManuallySet = false;
                                         selectedCategoryName = 'Tiền lương';
                                         selectedCategoryIcon =
                                             CategoryUtils.getCategoryIcon(
@@ -1078,10 +1446,26 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
                                       });
                                       _isHabitAutofilledNotifier.value = false;
                                       _autoFilledCategory = null;
-                                      _autoFilledDescription = null;
-                                      _onAmountChanged(
-                                        _amountRawNotifier.value,
-                                      );
+                                      _autoFilledIsIncome = null;
+                                      final trimmed = _descriptionController
+                                          .text
+                                          .trim();
+                                      if (HabitSuggestionService.normalizeNote(
+                                            trimmed,
+                                          ).length >=
+                                          2) {
+                                        final reqId = ++_habitRequestSeq;
+                                        unawaited(
+                                          _evaluateHabitFromNote(
+                                            trimmed,
+                                            reqId,
+                                          ),
+                                        );
+                                      } else {
+                                        _onAmountChanged(
+                                          _amountRawNotifier.value,
+                                        );
+                                      }
                                     }
                                   },
                                 ),
@@ -1229,6 +1613,9 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
                             },
                           ),
                         ),
+
+                        // 2.5. CHIP SỐ TIỀN PHỔ BIẾN THEO THÓI QUEN (2-3 CHIPS KHI SỐ TIỀN BIẾN ĐỘNG)
+                        _buildHabitPopularAmountChips(isDark, activeColor),
 
                         const SizedBox(height: 14),
 
@@ -1566,8 +1953,105 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
     );
   }
 
+  Widget _buildHabitPopularAmountChips(bool isDark, Color activeColor) {
+    return ValueListenableBuilder<List<double>>(
+      valueListenable: _habitPopularAmountsNotifier,
+      builder: (context, amounts, _) {
+        if (amounts.isEmpty) return const SizedBox.shrink();
+        final isVi = LanguageService.instance.isVietnamese;
+
+        return Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: ValueListenableBuilder<String>(
+            valueListenable: _amountRawNotifier,
+            builder: (context, rawText, _) {
+              final currentVal =
+                  double.tryParse(rawText.replaceAll(RegExp(r'[^0-9]'), '')) ??
+                  0.0;
+
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.history_rounded,
+                      size: 14,
+                      color: activeColor,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      isVi ? 'Thói quen:' : 'Frequent:',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: context.textSecondaryColor,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    for (int i = 0; i < amounts.length; i++) ...[
+                      if (i > 0) const SizedBox(width: 8),
+                      Builder(
+                        builder: (context) {
+                          final amt = amounts[i];
+                          final isSelected =
+                              currentVal > 0 &&
+                              (currentVal - amt).abs() < 0.5;
+                          return AnimatedScaleButton(
+                            scaleDown: 0.92,
+                            onTap: () => _onSelectPopularAmountChip(amt),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isSelected
+                                    ? activeColor
+                                    : activeColor.withValues(
+                                        alpha: isDark ? 0.18 : 0.1,
+                                      ),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: isSelected
+                                      ? activeColor
+                                      : activeColor.withValues(alpha: 0.4),
+                                  width: 1.2,
+                                ),
+                              ),
+                              child: Text(
+                                CurrencyUtils.formatCurrency(amt),
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: isSelected
+                                      ? Colors.white
+                                      : (isDark
+                                            ? Colors.white
+                                            : activeColor),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ],
+                ),
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildQuickCategorySection(bool isDark, Color activeColor) {
-    final categories = isIncome ? _topIncomeCategories : _topExpenseCategories;
+    final baseCategories =
+        isIncome ? _topIncomeCategories : _topExpenseCategories;
+    final categories = baseCategories.contains(selectedCategoryName)
+        ? baseCategories
+        : [selectedCategoryName, ...baseCategories];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1738,7 +2222,9 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
 
               final catName = categories[index];
               final isSel = selectedCategoryName == catName;
-              final catIcon = CategoryUtils.getCategoryIcon(catName);
+              final catIcon = isSel
+                  ? selectedCategoryIcon
+                  : CategoryUtils.getCategoryIcon(catName);
               final vibrantColor = CategoryUtils.getVibrantColor(catName);
 
               return AnimatedScaleButton(
@@ -1825,6 +2311,70 @@ class _AddTransactionScreenState extends ConsumerState<AddTransactionScreen> {
                 onSelectKeyword: _onSelectKeywordTag,
                 activeColor: activeColor,
                 isDark: isDark,
+              ),
+
+              // 1.5. Dải gợi ý hoàn tất ghi chú đầy đủ từ lịch sử thói quen
+              ValueListenableBuilder<List<String>>(
+                valueListenable: _habitNoteSuggestionsNotifier,
+                builder: (context, noteChips, _) {
+                  if (noteChips.isEmpty) return const SizedBox.shrink();
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      physics: const BouncingScrollPhysics(),
+                      child: Row(
+                        children: [
+                          for (int i = 0; i < noteChips.length; i++) ...[
+                            if (i > 0) const SizedBox(width: 8),
+                            AnimatedScaleButton(
+                              scaleDown: 0.93,
+                              onTap: () => _onSelectHabitNoteChip(noteChips[i]),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: context.income.withValues(
+                                    alpha: isDark ? 0.2 : 0.11,
+                                  ),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                    color: context.income.withValues(
+                                      alpha: 0.35,
+                                    ),
+                                  ),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.auto_awesome_rounded,
+                                      size: 12,
+                                      color: context.income,
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      noteChips[i],
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: isDark
+                                            ? Colors.white
+                                            : context.income,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  );
+                },
               ),
 
               const SizedBox(height: 10),

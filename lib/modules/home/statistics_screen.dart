@@ -1321,6 +1321,7 @@ class StatisticsScreenState extends State<StatisticsScreen>
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
+      showDragHandle: false,
       builder: (modalContext) {
         return StreamBuilder<List<TransactionModel>>(
           stream: sheetStream,
@@ -1340,11 +1341,7 @@ class StatisticsScreenState extends State<StatisticsScreen>
             }).toList();
 
             final actualTx = filteredAll
-                .where(
-                  (tx) =>
-                      !tx.isTransfer &&
-                      (tx.goalId == null || tx.goalId!.isEmpty),
-                )
+                .where((tx) => !tx.isAssetReallocation)
                 .toList();
             final filteredByType = actualTx
                 .where((tx) => _isExpense ? !tx.isIncome : tx.isIncome)
@@ -1666,6 +1663,7 @@ class StatisticsScreenState extends State<StatisticsScreen>
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
+      showDragHandle: false,
       builder: (context) => StatefulBuilder(
         builder: (context, setModalState) {
           final canPrevYear = (tempYear - 1) >= 2000;
@@ -1883,6 +1881,7 @@ class StatisticsScreenState extends State<StatisticsScreen>
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
+      showDragHandle: false,
       builder: (ctx) => SafeArea(
         top: false,
         child: Container(
@@ -2013,6 +2012,7 @@ class StatisticsScreenState extends State<StatisticsScreen>
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
+      showDragHandle: false,
       builder: (ctx) => SafeArea(
         top: false,
         child: Container(

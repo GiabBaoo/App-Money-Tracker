@@ -8,6 +8,7 @@ import '../models/wallet_model.dart';
 import '../models/budget_model.dart';
 import '../models/goal_model.dart';
 import '../utils/currency_format_utils.dart';
+import 'financial_calculation_service.dart';
 
 class AiFinancialSnapshot {
   final double totalBalance;
@@ -87,7 +88,14 @@ class AiFinancialContextService {
     double todayInc = 0.0;
     final Map<String, double> catMap = {};
 
-    for (var tx in allTxs) {
+    // Cùng quy tắc với StatisticsScreen: loại chuyển tiền/nạp-rút mục tiêu/đã xóa.
+    final monthMetrics = FinancialCalculationService.calculatePeriodMetrics(
+      allTxs,
+      filterMonth: now.month,
+      filterYear: now.year,
+    );
+
+    for (var tx in FinancialCalculationService.operationalOnly(allTxs)) {
       final isThisMonth =
           tx.date.year == now.year && tx.date.month == now.month;
       final isToday = isThisMonth && tx.date.day == now.day;
@@ -103,6 +111,9 @@ class AiFinancialContextService {
         if (isToday) todayExp += tx.amount;
       }
     }
+
+    monthInc = monthMetrics.totalIncome;
+    monthExp = monthMetrics.totalExpense; // đã gồm phí chuyển khoản
 
     // Top 3 danh mục chi tiêu lớn nhất tháng này
     final sortedCats = catMap.entries.toList()

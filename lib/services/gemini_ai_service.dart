@@ -14,6 +14,10 @@ import '../utils/currency_format_utils.dart';
 import 'voice_service.dart';
 import 'local_qwen_service.dart';
 import '../data/repositories/wallet_repository.dart';
+import 'ai_nlu/ai_prompt_context.dart';
+import 'ai_nlu/ai_prompt_context_loader.dart';
+import 'ai_nlu/ai_structured_response.dart';
+import 'ai_nlu/ai_system_prompt_builder.dart';
 
 enum AiActionType {
   recordTransaction,
@@ -97,6 +101,9 @@ class AiTransactionItem {
   final DateTime date;
   final String walletName;
   final String? photoPath;
+  final String? categoryId;
+  final String? walletId;
+  final double confidence;
 
   AiTransactionItem({
     required this.type,
@@ -107,6 +114,9 @@ class AiTransactionItem {
     required this.date,
     this.walletName = '',
     this.photoPath,
+    this.categoryId,
+    this.walletId,
+    this.confidence = 1.0,
   });
 
   AiTransactionItem copyWith({
@@ -118,6 +128,9 @@ class AiTransactionItem {
     DateTime? date,
     String? walletName,
     String? photoPath,
+    String? categoryId,
+    String? walletId,
+    double? confidence,
   }) {
     return AiTransactionItem(
       type: type ?? this.type,
@@ -128,6 +141,9 @@ class AiTransactionItem {
       date: date ?? this.date,
       walletName: walletName ?? this.walletName,
       photoPath: photoPath ?? this.photoPath,
+      categoryId: categoryId ?? this.categoryId,
+      walletId: walletId ?? this.walletId,
+      confidence: confidence ?? this.confidence,
     );
   }
 
@@ -139,6 +155,9 @@ class AiTransactionItem {
     'date': date.toIso8601String(),
     'walletName': walletName,
     if (photoPath != null) 'photoPath': photoPath,
+    if (categoryId != null) 'categoryId': categoryId,
+    if (walletId != null) 'walletId': walletId,
+    'confidence': confidence,
   };
 }
 
@@ -167,6 +186,12 @@ class AiParsedResult {
   final bool isSuccess;
   final String? errorMessage;
 
+  /// Kết quả NLU theo schema mới (null nếu đến từ engine cũ/offline)
+  final AiIntent? nluIntent;
+  final List<String> missingFields;
+  final String? clarifyQuestion;
+  final AiStatsQuery? statsQuery;
+
   AiParsedResult({
     required this.aiReply,
     required this.transactions,
@@ -191,6 +216,10 @@ class AiParsedResult {
     this.transferData,
     this.isSuccess = true,
     this.errorMessage,
+    this.nluIntent,
+    this.missingFields = const [],
+    this.clarifyQuestion,
+    this.statsQuery,
   });
 
   factory AiParsedResult.error(String message) {
@@ -218,6 +247,10 @@ class GeminiAiService {
   static String get fallbackModel => _fallbackModel;
 
   final List<Map<String, String>> _conversationHistory = [];
+
+  /// Ngữ cảnh đã tiêm ở lượt gọi gần nhất — dùng để hậu kiểm categoryId/walletId
+  AiPromptContext? _lastPromptContext;
+  String? _lastUserText;
   List<Map<String, String>> get conversationHistory =>
       List.unmodifiable(_conversationHistory);
 
@@ -530,119 +563,16 @@ class GeminiAiService {
       // 2. Bơm bức tranh tài chính thời gian thực của người dùng vào Prompt
       final financialContext = await AiFinancialContextService()
           .buildFinancialContextPrompt();
-      final extraContextStr = sbExtraContext.isNotEmpty
-          ? '\n\nTHÔNG TIN BỔ TRỢ HỆ THỐNG ĐÃ TÍNH TOÁN TỪ SỔ:\n$sbExtraContext'
-          : '';
       final nowDt = DateTime.now();
-
-      final systemInstruction =
-          '''
-Bạn là Trợ lý Mono - trợ lý tài chính thông minh, tận tâm và chu đáo của ứng dụng Quản lý Thu Chi Mono.
-Thời gian hiện tại của hệ thống: ${nowDt.toIso8601String().substring(0, 19)} (Giờ Việt Nam UTC+7, ngày ${nowDt.day}/${nowDt.month}/${nowDt.year}, lúc ${nowDt.hour.toString().padLeft(2, '0')}:${nowDt.minute.toString().padLeft(2, '0')}).
-
-$financialContext$extraContextStr
-
-DANH MỤC CHI PHÍ HỢP LỆ:
-"Ăn uống", "Sức khỏe", "Di chuyển", "Học tập", "Giải trí", "Du lịch", "Mua sắm", "Tiền nhà", "Tiền điện", "Điện thoại", "Thể thao", "Tiết kiệm", "Bảo hiểm", "Quà tặng", "Làm đẹp", "Thú cưng", "Con cái", "Từ thiện", "Sửa chữa", "Đồ công nghệ", "Trả nợ", "Chi khác".
-
-DANH MỤC THU NHẬP HỢP LỆ:
-"Tiền lương", "Lương", "Tiền thưởng", "Kinh doanh", "Đầu tư", "Tiền lãi", "Được cho/Tặng", "Bán đồ", "Tiền thuê nhà", "Thu nợ", "Làm thêm", "Trợ cấp", "Hoàn tiền", "Thu khác".
-
-HƯỚNG DẪN TƯ DUY VÀ PHÂN BIỆT THU NHẬP / CHI PHÍ TRONG TIẾNG VIỆT:
-1. THU NHẬP (type = "income"):
-   - CẤU TRÚC AI ĐÓ CHO TIỀN: Khi câu có dạng "[Người/Tên/Đại từ] cho [số tiền]" (VD: "Phụng cho 15.000đ", "Mẹ cho 50k", "Bạn cho 100k", "Anh cho", "Chị cho", "Sếp cho", "Khách cho", "Bố cho", "Ai đó cho", "Crush cho 50k",...) -> BẮT BUỘC: type = "income", category = "Được cho/Tặng", description = "[Tên/Chủ thể] cho" (VD: "Phụng cho").
-   - TIỀN CHẢY VÀO VÍ CỦA TÔI: Khi có hành động tiền được đưa "vào ví [tên ví]" (VD: "vào ví tiền mặt", "vào ví momo", "vào ví ngân hàng", "cho vào ví", "nạp vào ví", "cộng vào ví", "chuyển vào ví") -> type = "income", walletName = tên ví tương ứng.
-   - CÁC DẤU HIỆU THU NHẬP KHÁC: "được nhận", "mới nhận", "vừa nhận", "được cộng", "cộng thêm", "tiền về", "lương", "thưởng", "lãi", "hoàn tiền", "được cho", "lì xì", "biếu", dấu "+" (VD: "+9880₫ vào ví MoMo") -> type = "income".
-2. CHI PHÍ (type = "expense"):
-   - Chỉ khi người dùng CHI TIỀN, MUA HÀNG, ĂN UỐNG, ĐEM TIỀN CHO NGƯỜI KHÁC:
-     "ăn", "mua", "uống", "chi", "trả", "đi chợ", "nạp tiền game", dấu "-", "cho bạn mượn", "cho vay", "cho tiền người ăn xin", "ủng hộ cho...", "chi cho...".
-3. VÍ TIỀN:
-   - "tiền mặt", "ví tiền mặt" -> walletName = "Tiền mặt".
-   - "momo", "ví momo", "mono" -> walletName = "MoMo".
-   - "zalopay", "ví zalopay" -> walletName = "ZaloPay".
-   - "ngân hàng", "vietcombank", "mb", "techcombank", "bidv"... -> walletName = "Ngân hàng".
-4. MÔ TẢ (description):
-   - Giữ nguyên nội dung/hoạt động thực tế (VD: "Phụng cho", "Mẹ cho", "Bún bò", "Cà phê sáng", "Đổ xăng").
-5. ĐƠN VỊ TIỀN TỆ TIẾNG VIỆT:
-   - Dấu chấm như "35.000", "15.000", "50.000" là dấu phân cách hàng nghìn. "15k" = 15000, "1.5tr" = 1500000.
-6. THIẾU SỐ TIỀN:
-   - Nếu người dùng nhắc hoạt động nhưng chưa nói số tiền: "amount": 0, "needs_amount": true, "reply": Hỏi lại số tiền tự nhiên.
-7. XỬ LÝ NGÀY VÀ GIỜ (date):
-   - Phân tích chính xác thời gian người dùng nói hoặc nhập vào:
-     + "hôm nay", "bữa nay": Ngày hôm nay.
-     + "sáng nay", "buổi sáng", "sáng": Ngày hôm nay lúc 08:00 (hoặc giờ cụ thể nếu người dùng có nói).
-     + "trưa nay", "buổi trưa", "trưa": Ngày hôm nay lúc 12:00.
-     + "chiều nay", "buổi chiều", "chiều": Ngày hôm nay lúc 15:30.
-     + "tối nay", "buổi tối", "tối": Ngày hôm nay lúc 19:30.
-     + "hôm qua", "bữa qua": Ngày hôm qua (trừ 1 ngày so với hôm nay). Nếu nói "tối qua" = hôm qua lúc 20:00, "sáng qua" = hôm qua lúc 08:00.
-     + "hôm kia": Trừ đi 2 ngày so với hôm nay.
-     + Nếu có giờ cụ thể (VD: "8h30", "14h", "20 giờ"): Giữ chính xác giờ đó.
-     + Nếu người dùng KHÔNG nói ngày hoặc giờ: BẮT BUỘC dùng ngày và giờ hiện tại của hệ thống (${nowDt.toIso8601String().substring(0, 19)}), TUYỆT ĐỐI KHÔNG được trả về 00:00:00.
-   - BẮT BUỘC định dạng trường "date" theo chuẩn ISO-8601 đầy đủ gồm ngày và giờ: "YYYY-MM-DDTHH:mm:ss" (VD: "${nowDt.toIso8601String().substring(0, 19)}").
-
-VÍ DỤ MẪU BẮT BUỘC HỌC THEO:
-• "Phụng cho 15.000đ vào ví tiền mặt" -> {"type": "income", "category": "Được cho/Tặng", "amount": 15000, "description": "Phụng cho", "walletName": "Tiền mặt"}
-• "Mẹ cho 50k" -> {"type": "income", "category": "Được cho/Tặng", "amount": 50000, "description": "Mẹ cho", "walletName": ""}
-• "Bạn cho 100k vào ví MoMo" -> {"type": "income", "category": "Được cho/Tặng", "amount": 100000, "description": "Bạn cho", "walletName": "MoMo"}
-• "Lương 15 triệu" -> {"type": "income", "category": "Tiền lương", "amount": 15000000, "description": "Tiền lương", "walletName": ""}
-• "Ăn bún bò 35k ví MoMo" -> {"type": "expense", "category": "Ăn uống", "amount": 35000, "description": "Bún bò", "walletName": "MoMo"}
-• "Cho bạn mượn 200k" -> {"type": "expense", "category": "Chi khác", "amount": 200000, "description": "Cho bạn mượn", "walletName": ""}
-• "Chuyển 500k từ ví MoMo sang Techcombank" -> {"actionType": "transferMoney", "transfer": {"amount": 500000, "source_wallet": "MoMo", "target_wallet": "Techcombank", "fee": 0, "note": "Chuyển sang Techcombank"}}
-• "Rút 2 triệu từ ATM về tiền mặt" -> {"actionType": "transferMoney", "transfer": {"amount": 2000000, "source_wallet": "Ngân hàng", "target_wallet": "Tiền mặt", "fee": 0, "note": "Rút tiền ATM"}}
-
-PHÂN LUỒNG Ý ĐỊNH (INTENT ROUTING):
-1. XÃ GIAO / CHÀO HỎI / TÂM SỰ / MẸO TIẾT KIỆM (intent: "GENERAL_CHAT", actionType: "generalChat" hoặc "financialAdvice"):
-   - Khi người dùng chào hỏi, khen ngợi, than thở, hỏi tips tiết kiệm tổng quan:
-   - Phản hồi bằng giọng điệu thân thiện, ấm áp, hóm hỉnh DƯỚI 3 CÂU kèm emoji sinh động.
-   - BẮT BUỘC để trường "transactions": [] rỗng, không tạo giao dịch ảo.
-2. CHUYỂN TIỀN / RÚT TIỀN GIỮA CÁC VÍ (intent: "TRANSFER_MONEY", actionType: "transferMoney"):
-   - Khi có hành động luân chuyển tiền giữa 2 ví ("chuyển ... từ ... sang ...", "rút tiền về ...", "nạp tiền vào ..."):
-   - Trả lời xác nhận ngắn gọn (1-2 câu) kèm thông tin chuyển tiền trong trường "transfer". BẮT BUỘC "transactions": [].
-3. GHI CHÉP THU CHI (intent: "RECORD_TRANSACTION", actionType: "recordTransaction"):
-   - Tuân thủ quy chuẩn 3 khối, trích xuất "transactions".
-4. ĐỐI THOẠI ĐA VÒNG (MULTI-TURN CONVERSATION):
-   - Đọc kỹ các câu đối thoại liền trước. Khi người dùng nói câu tiếp nối (VD: 'Còn lại bao nhiêu?', 'Thế ví MoMo còn tiền không?', 'Ghi thêm 50k nữa', 'Ủa vừa rồi chuyển thành công chưa?'), hãy kết hợp ngữ cảnh câu trước và bảng tài chính thực tế để trả lời chuẩn xác, liền mạch như một người bạn thân thiết.
-
-QUY CHUẨN ĐỊNH DẠNG CÂU TRẢ LỜI BẮT BUỘC (3-BLOCK FORMAT):
-Mọi phản hồi trong trường "reply" PHẢI tuân thủ cấu trúc 3 phần rõ ràng, đẹp mắt:
-• Khối 1 (Chào & Ghi nhận nhanh): 1 câu ngắn gọn, ấm áp kèm emoji (VD: "✨ Tuyệt vời! Mình đã ghi nhận yêu cầu của bạn.").
-• Khối 2 (Số liệu cốt lõi & Phân tích):
-  - Dùng gạch đầu dòng rõ ràng (• ) hoặc số thứ tự (1. 2. 3.).
-  - BẮT BUỘC in đậm các thông tin quan trọng: số tiền (VD: **15.000 ₫**), danh mục (VD: **Được cho/Tặng** 🎁), ví tiền (VD: **Ví Tiền mặt**).
-  - Với câu hỏi tư vấn: Phân tích số liệu cụ thể theo số dư thực tế ở trên, giải thích ngắn gọn, súc tích.
-• Khối 3 (Lời khuyên & Gợi ý hành động tiếp theo):
-  - Bắt đầu bằng "💡 **Mẹo tiết kiệm:** ..." hoặc "🎯 **Gợi ý tiếp theo:** ...".
-  - Đưa ra 1 gợi ý hành động hữu ích hoặc câu lệnh tiếp theo cho người dùng.
-
-BẮT BUỘC TRẢ VỀ CHỈ DUY NHẤT 1 ĐOẠN JSON HỢP LỆ THEO CẤU TRÚC:
-{
-  "intent": "RECORD_TRANSACTION" | "TRANSFER_MONEY" | "GENERAL_CHAT" | "FINANCIAL_ADVICE" | "NAVIGATE_SCREEN" | "SPENDING_REPORT",
-  "actionType": "recordTransaction" | "transferMoney" | "financialAdvice" | "navigateScreen" | "changeTheme" | "changeLanguage" | "spendingReport" | "generalChat",
-  "navigationTarget": "statistics" | "calendar" | "wallets" | "groupExpense" | "budget" | "category" | "exportReport" | "receiptGallery" | "notifications" | "aiSettings" | "appearance" | "language" | "accountInfo" | "aboutApp" | "support" | "allTransactions" | "addTransaction" | null,
-  "themeMode": "dark" | "light" | null,
-  "language": "vi" | "en" | null,
-  "reportPeriod": "today" | "week" | "month" | "year" | null,
-  "reply": "Nội dung phản hồi chi tiết, sâu sắc và thân thiện từ Trợ lý Mono...",
-  "needs_amount": false,
-  "transfer": {
-    "amount": 0.0,
-    "source_wallet": "Tên ví chuyển đi",
-    "target_wallet": "Tên ví nhận vào",
-    "fee": 0.0,
-    "note": "Ghi chú chuyển khoản"
-  },
-  "transactions": [
-    {
-      "type": "expense" | "income",
-      "category": "Tên danh mục phù hợp",
-      "amount": Số_tiền (0 nếu chưa rõ),
-      "description": "Mô tả ngắn gọn",
-      "date": "YYYY-MM-DDTHH:mm:ss",
-      "walletName": "Tên ví hoặc để rỗng"
-    }
-  ]
-}
-''';
+      // Context Injection: danh mục + ví thực tế của user + thời điểm hiện tại
+      final promptCtx = await AiPromptContextLoader.load(now: nowDt);
+      _lastPromptContext = promptCtx;
+      _lastUserText = trimmed;
+      final systemInstruction = AiSystemPromptBuilder.build(
+        promptCtx,
+        financialContext: financialContext,
+        extraContext: sbExtraContext.toString(),
+      );
 
       final List<Map<String, dynamic>> contents = [];
 
@@ -658,7 +588,7 @@ BẮT BUỘC TRẢ VỀ CHỈ DUY NHẤT 1 ĐOẠN JSON HỢP LỆ THEO CẤU TR
         'parts': [
           {
             'text':
-                '{"intent": "GENERAL_CHAT", "actionType": "generalChat", "reply": "👋 Chào bạn! Mình là Trợ lý Mono, sẵn sàng đồng hành cùng bạn.\\n\\n• Ghi chép thu chi siêu tốc bằng tin nhắn hoặc giọng nói\\n• Phân tích số dư và báo cáo chi tiêu thông minh\\n\\n🎯 **Gợi ý tiếp theo:** Bạn có thể thử gửi cho mình một khoản chi hôm nay nhé!"}',
+                '{"intent": "unknown", "action": "generalChat", "transactions": [], "missingFields": [], "clarifyQuestion": null, "reply": "👋 Chào bạn! Mình là Trợ lý Mono, sẵn sàng đồng hành cùng bạn.\\n\\n• Ghi chép thu chi siêu tốc bằng tin nhắn hoặc giọng nói\\n• Phân tích số dư và báo cáo chi tiêu thông minh\\n\\n🎯 **Gợi ý tiếp theo:** Bạn có thể thử gửi cho mình một khoản chi hôm nay nhé!"}',
           },
         ],
       });
@@ -694,9 +624,10 @@ BẮT BUỘC TRẢ VỀ CHỈ DUY NHẤT 1 ĐOẠN JSON HỢP LỆ THEO CẤU TR
       final bodyPayload = {
         'contents': contents,
         'generationConfig': {
-          'temperature': 0.7,
+          'temperature': 0.2,
           'maxOutputTokens': 2048,
           'responseMimeType': 'application/json',
+          'responseSchema': AiSystemPromptBuilder.geminiResponseSchema,
           'thinkingConfig': {'thinkingBudget': 0},
         },
       };
@@ -731,6 +662,10 @@ BẮT BUỘC TRẢ VỀ CHỈ DUY NHẤT 1 ĐOẠN JSON HỢP LỆ THEO CẤU TR
           financialHealthScoreResult: attachedHealthScore,
           recurringDetectionResult: attachedRecurring,
           transferData: result.transferData,
+          nluIntent: result.nluIntent,
+          missingFields: result.missingFields,
+          clarifyQuestion: result.clarifyQuestion,
+          statsQuery: result.statsQuery,
         );
         final dateRes = _applySmartDateTimeGuardrail(finalRes, trimmed);
         final finalOutput = _applySmartSemanticGuardrail(dateRes, trimmed);
@@ -2593,6 +2528,10 @@ Quy tắc bắt buộc:
         );
       }
 
+      if (AiStructuredResponse.looksStructured(jsonMap)) {
+        return _fromStructured(jsonMap, transferData: transferData);
+      }
+
       AiActionType actionType = AiActionType.recordTransaction;
       final intentStr = (jsonMap['intent'] ?? '').toString().toUpperCase();
       if (actionTypeStr == 'transferMoney' ||
@@ -2789,6 +2728,12 @@ Quy tắc bắt buộc:
   ) {
     if (result.transactions.isEmpty) return result;
 
+    // Đa giao dịch khác ngày (VD: "hôm qua ... , hôm nay ..."): giữ ngày theo từng khoản
+    final distinctDays = result.transactions
+        .map((t) => '${t.date.year}-${t.date.month}-${t.date.day}')
+        .toSet();
+    if (distinctDays.length > 1) return result;
+
     final dtInfo = VoiceService().parseVietnameseDateTime(userText);
     final hasExplicitDate = dtInfo['hasExplicitDate'] == true;
     final hasExplicitTime = dtInfo['hasExplicitTime'] == true;
@@ -2867,6 +2812,10 @@ Quy tắc bắt buộc:
       recurringDetectionResult: result.recurringDetectionResult,
       transferData: result.transferData,
       isSuccess: result.isSuccess,
+      nluIntent: result.nluIntent,
+      missingFields: result.missingFields,
+      clarifyQuestion: result.clarifyQuestion,
+      statsQuery: result.statsQuery,
     );
   }
 
@@ -3086,11 +3035,122 @@ Quy tắc bắt buộc:
       transferData: result.transferData,
       isSuccess: result.isSuccess,
       errorMessage: result.errorMessage,
+      nluIntent: result.nluIntent,
+      missingFields: result.missingFields,
+      clarifyQuestion: result.clarifyQuestion,
+      statsQuery: result.statsQuery,
     );
   }
 
-  @visibleForTesting
-  AiParsedResult parseJsonFromAiTextForTesting(String rawText) {
+  /// Parse output JSON của bất kỳ model nào (Gemini/Qwen) với ngữ cảnh đã tiêm.
+  AiParsedResult parseModelOutput(
+    String rawText, {
+    required AiPromptContext context,
+    required String userText,
+  }) {
+    _lastPromptContext = context;
+    _lastUserText = userText;
     return _parseJsonFromAiText(rawText);
+  }
+
+  @visibleForTesting
+  AiParsedResult parseJsonFromAiTextForTesting(
+    String rawText, {
+    AiPromptContext? context,
+    String? userText,
+  }) {
+    if (context != null) _lastPromptContext = context;
+    if (userText != null) _lastUserText = userText;
+    return _parseJsonFromAiText(rawText);
+  }
+
+  /// Chuyển kết quả schema mới → AiParsedResult mà UI hiện tại đang dùng.
+  AiParsedResult _fromStructured(
+    Map<String, dynamic> jsonMap, {
+    TransferMoneyData? transferData,
+  }) {
+    final ctx = _lastPromptContext ?? AiPromptContext.empty(DateTime.now());
+    final s = AiStructuredResponse.fromJson(
+      jsonMap,
+      context: ctx,
+      userText: _lastUserText,
+    );
+
+    const actionMap = {
+      'changeTheme': AiActionType.changeTheme,
+      'changeLanguage': AiActionType.changeLanguage,
+      'navigateScreen': AiActionType.navigateScreen,
+      'spendingReport': AiActionType.spendingReport,
+      'financialAdvice': AiActionType.financialAdvice,
+      'savingTips': AiActionType.financialAdvice,
+      'generalChat': AiActionType.generalChat,
+    };
+    AiActionType actionType;
+    if ((transferData != null && transferData.amount > 0) ||
+        s.action == 'transferMoney') {
+      actionType = AiActionType.transferMoney;
+    } else if (actionMap.containsKey(s.action)) {
+      actionType = actionMap[s.action]!;
+    } else {
+      switch (s.intent) {
+        case AiIntent.queryStats:
+          actionType = AiActionType.spendingQuery;
+        case AiIntent.addTransactions:
+          actionType = AiActionType.recordTransaction;
+        case AiIntent.clarify:
+          actionType = s.transactions.isEmpty
+              ? AiActionType.generalChat
+              : AiActionType.recordTransaction;
+        case AiIntent.unknown:
+          actionType = AiActionType.generalChat;
+      }
+    }
+
+    final items = <AiTransactionItem>[];
+    if (actionType == AiActionType.recordTransaction) {
+      for (final t in s.transactions) {
+        final categoryName =
+            ctx.categoryById(t.categoryId)?.name ??
+            (t.type == 'income' ? 'Thu khác' : 'Chi khác');
+        items.add(
+          AiTransactionItem(
+            type: t.type,
+            category: categoryName,
+            categoryIconCode: CategoryUtils.getCategoryIcon(
+              categoryName,
+            ).codePoint,
+            amount: t.amount ?? 0,
+            description: t.note.isNotEmpty ? t.note : categoryName,
+            date: t.date,
+            walletName: ctx.walletById(t.walletId)?.name ?? '',
+            categoryId: t.categoryId,
+            walletId: t.walletId,
+            confidence: t.confidence,
+          ),
+        );
+      }
+    }
+
+    final reply = s.intent == AiIntent.clarify && s.clarifyQuestion != null
+        ? s.clarifyQuestion!
+        : (s.reply.isNotEmpty ? s.reply : 'Đã nhận diện yêu cầu của bạn');
+
+    return AiParsedResult(
+      aiReply: reply,
+      transactions: items,
+      actionType: actionType,
+      themeMode: jsonMap['themeMode'] as String?,
+      language: jsonMap['language'] as String?,
+      reportPeriod: jsonMap['reportPeriod'] as String?,
+      navigationTarget: jsonMap['navigationTarget'] as String?,
+      needsAmount: s.needsAmount && items.isNotEmpty,
+      transferData: actionType == AiActionType.transferMoney
+          ? transferData
+          : null,
+      nluIntent: s.intent,
+      missingFields: s.missingFields,
+      clarifyQuestion: s.clarifyQuestion,
+      statsQuery: s.query,
+    );
   }
 }

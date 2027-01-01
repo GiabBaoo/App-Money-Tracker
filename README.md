@@ -26,10 +26,11 @@ A modern, offline-first personal and group financial management mobile applicati
 ### 4. Financial Reports & Analytics
 - **Interactive Charts**: Pie charts, bar charts, and trend visualizations powered by `fl_chart`.
 - **Precision Financial Metrics**: Dedicated calculation engine (`FinancialCalculationService` & integer minor-unit arithmetic) ensuring accurate totals, category breakdowns, and net worth without floating-point drift.
-- **Data Export**: Export financial reports to **PDF**, **Excel (.xlsx)**, and **CSV**.
+- **Canonical Financial Report & Data Export**: Unified `FinancialReport` model built from SQLite (`FinancialReportLoader` & `FinancialReportBuilder`) and exported via `ReportExportService` to **JSON** (UTF-8, schema-versioned), **CSV** (UTF-8 BOM for Excel), **Excel (.xlsx)** (`Summary`, `Categories`, `Daily Breakdown`, conditional `Budget`), and **PDF**.
 
 ### 5. Smart Utilities & AI Integration
-- **AI Financial Assistant**: Powered by Google Gemini API to analyze spending habits, answer financial questions, and provide budgeting insights.
+- **AI Financial Assistant & Vietnamese NLU**: Powered by Google Gemini API with structured Vietnamese NLU parsing (`ai_nlu`), optional local Qwen fallback (`LocalQwenService`), spending habit analysis, and budgeting insights.
+- **Habit-Based Transaction Suggestions**: Smart category and transaction suggestions (`HabitSuggestionService`) backed by indexed local SQLite history.
 - **Voice Input**: Log transactions hands-free using speech-to-text (`speech_to_text`).
 - **Home Screen Widgets**: Quick balance/expense overview directly on the device home screen (`home_widget`).
 - **Smart Notifications**: Budget threshold alerts, bill reminders, and distraction-free background sync notifications with monochrome Android status bar icons.
@@ -70,7 +71,7 @@ lib/
 │   └── repositories/      # Domain repositories (Wallet, Transaction, Budget, Goal, etc.)
 ├── features/
 │   └── group_expense/     # Clean-architecture group expense module (data/domain/presentation)
-├── models/                # Core domain models (User, Wallet, Transaction, Budget, Goal, etc.)
+├── models/                # Core domain models (User, Wallet, Transaction, Budget, Goal, FinancialReport, etc.)
 ├── modules/               # Feature UI screens
 │   ├── ai_assistant/      # AI financial assistant chat
 │   ├── auth/              # Sign in, sign up, password recovery
@@ -83,17 +84,21 @@ lib/
 │   ├── transaction/       # Add, edit, detail, list, and categories
 │   └── wallet/            # Wallet creation & transaction history
 ├── services/              # Auth, Firestore, Sync, SyncTrigger, MidnightSync, FinancialCalculation,
-│                          # LedgerReconciliation, TransactionBalance, ReceiptStorage, Location,
-│                          # PlaceNameResolver, SmartNotification, Theme, Language, AI
+│                          # FinancialReportBuilder/Loader, ReportExport, LedgerReconciliation,
+│                          # TransactionBalance, ReceiptStorage, Location, PlaceNameResolver,
+│                          # SmartNotification, HabitSuggestion, Theme, Language, AI & ai_nlu/
 ├── utils/                 # Finance precision arithmetic, time utils, currency/category helpers
 └── widgets/               # Reusable UI components (LocationPickerSheet, MiniLocationMap,
                            # DayGroupedTransactionList, VoiceInputBottomSheet, etc.)
 
 test/
 ├── features/group_expense/  # Group expense & split calculation tests
-├── finance/                 # Precision arithmetic, double-entry transfer, atomic & goal tests
+├── finance/                 # Precision arithmetic, double-entry transfer, atomic, goal,
+│                            # FinancialReportBuilder, and JSON/CSV/Excel export tests
 ├── regression/              # Phase 1–4 security, precision, sync, and logging regression suites
+├── services/                # Habit suggestion service tests
 ├── sync/                    # Daily backup scheduling & multi-device sync convergence tests
+├── ai_nlu_parser_test.dart
 ├── balance_deduction_and_backup_test.dart
 ├── location_transaction_test.dart
 ├── phase3_reliable_sync_test.dart

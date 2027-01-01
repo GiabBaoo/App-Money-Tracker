@@ -5,6 +5,10 @@ import 'ai_config_service.dart';
 import 'gemini_ai_service.dart';
 import 'ai_financial_context_service.dart';
 import '../utils/category_utils.dart';
+import 'ai_nlu/ai_prompt_context.dart';
+import 'ai_nlu/ai_prompt_context_loader.dart';
+import 'ai_nlu/ai_structured_response.dart';
+import 'ai_nlu/ai_system_prompt_builder.dart';
 
 /// Dịch vụ Trí tuệ Nhân tạo Local chuyên biệt cho Mô hình Qwen 2.5 1.5B-Instruct
 /// - Hỗ trợ suy luận cục bộ (Local On-Device / Local Host Bridge)
@@ -20,6 +24,7 @@ class LocalQwenService {
   http.Client get _client => _customClient ??= http.Client();
 
   final List<Map<String, String>> _conversationHistory = [];
+  AiPromptContext? _lastPromptContext;
   List<Map<String, String>> get conversationHistory =>
       List.unmodifiable(_conversationHistory);
 
@@ -108,59 +113,15 @@ class LocalQwenService {
 
     try {
       final now = DateTime.now();
-      final localIsoTime = now.toIso8601String().substring(0, 19);
       final financialContext = await AiFinancialContextService()
           .buildFinancialContextPrompt();
-
-      final systemPrompt =
-          '''
-Bạn là Trợ lý Mono - Trí tuệ Nhân tạo Quản lý Chi tiêu Cá nhân thông minh, thân thiện, bảo mật hoạt động ngay trên thiết bị.
-THỜI GIAN THỰC TẾ HỆ THỐNG: $localIsoTime (Năm ${now.year}, Tháng ${now.month}, Ngày ${now.day}, Giờ ${now.hour}:${now.minute.toString().padLeft(2, '0')}).
-
-$financialContext
-
-NHIỆM VỤ CHÍNH:
-1. Ghi chép thu/chi tự nhiên: Trích xuất chính xác "amount", "type" (expense hoặc income), "category", "description", "walletName", "date" (chuẩn ISO-8601 YYYY-MM-DDTHH:mm:ss). Đặt intent = "RECORD_TRANSACTION", actionType = "recordTransaction".
-   - KHOẢN THU (type = "income"): Khi câu nói có từ khóa nạp tiền, cộng tiền, tiền lãi, lương, thưởng, được cho ("cộng 11đ tiền lãi vào ví momo", "lãi tiết kiệm", "nạp tiền", "+50k") -> type = "income". Với các câu tiền lãi, đặt category = "Tiền lãi", description = "Tiền lãi".
-2. Chuyển tiền / Rút tiền giữa các ví ("Chuyển 500k từ ví Momo sang Techcombank", "Rút 2 triệu từ ATM về tiền mặt"):
-   - Đặt intent = "TRANSFER_MONEY", actionType = "transferMoney".
-   - Trả về đối tượng "transfer" gồm: "amount", "source_wallet", "target_wallet", "fee", "note".
-   - Để "transactions": [].
-3. Đàm thoại, chào hỏi, tâm sự & mẹo tiết kiệm: Trả lời tự nhiên, hóm hỉnh dưới 3 câu kèm emoji. Đặt intent = "GENERAL_CHAT", actionType = "generalChat", "transactions": [].
-4. Điều khiển & Tra cứu ứng dụng:
-   - Tra cứu chi tiêu theo mốc thời gian ("hôm nay đã tiêu gì", "mức chi tiêu 3 ngày qua"): actionType = "spendingQuery"
-   - Đổi giao diện tối/sáng: actionType = "changeTheme"
-   - Báo cáo tài chính tổng quan: actionType = "spendingReport"
-   - Tư vấn tài chính, phân bổ lương 50/30/20: actionType = "financialAdvice"
-
-BẮT BUỘC TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI CẤU TRÚC SAU:
-{
-  "aiReply": "Lời phản hồi thân thiện, ngắn gọn của Mono",
-  "intent": "RECORD_TRANSACTION | TRANSFER_MONEY | GENERAL_CHAT | FINANCIAL_ADVICE | SPENDING_REPORT | SPENDING_QUERY | CHANGE_THEME",
-  "actionType": "recordTransaction | transferMoney | changeTheme | changeLanguage | spendingReport | spendingQuery | financialAdvice | generalChat",
-  "themeMode": "dark | light | system",
-  "language": "vi | en",
-  "reportPeriod": "today | week | month | year",
-  "needsAmount": false,
-  "transfer": {
-    "amount": 500000,
-    "source_wallet": "MoMo",
-    "target_wallet": "Techcombank",
-    "fee": 0,
-    "note": "Chuyển tiền sang Techcombank"
-  },
-  "transactions": [
-    {
-      "type": "income | expense",
-      "category": "Ăn uống | Mua sắm | Di chuyển | Hóa đơn | Học tập | Sức khỏe | Giải trí | Tiết kiệm | Lương | Thưởng | Tiền lãi | Được cho/Tặng | Thu khác | Chi khác",
-      "amount": 35000,
-      "description": "ăn bún bò",
-      "date": "$localIsoTime",
-      "walletName": "MoMo"
-    }
-  ]
-}
-''';
+      // Context Injection dùng chung builder với Gemini
+      final promptCtx = await AiPromptContextLoader.load(now: now);
+      _lastPromptContext = promptCtx;
+      final systemPrompt = AiSystemPromptBuilder.build(
+        promptCtx,
+        financialContext: financialContext,
+      );
 
       final List<Map<String, String>> messages = [];
       messages.add({'role': 'system', 'content': systemPrompt});
@@ -252,6 +213,14 @@ BẮT BUỘC TRẢ VỀ DUY NHẤT 1 ĐỐI TƯỢNG JSON HỢP LỆ VỚI CẤU
       }
 
       final data = jsonDecode(jsonStr) as Map<String, dynamic>;
+      if (AiStructuredResponse.looksStructured(data)) {
+        return GeminiAiService().parseModelOutput(
+          jsonStr,
+          context:
+              _lastPromptContext ?? AiPromptContext.empty(DateTime.now()),
+          userText: userPrompt,
+        );
+      }
       final aiReply = (data['aiReply'] as String? ?? '').trim();
       final actionTypeStr =
           data['actionType'] as String? ?? 'recordTransaction';

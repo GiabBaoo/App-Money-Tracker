@@ -120,6 +120,62 @@ class CategoryRepository {
     }
   }
 
+  /// Danh mục thu nhập mặc định (đồng bộ với màn hình thêm giao dịch & AI)
+  static const List<String> defaultIncomeNames = [
+    'Tiền lương',
+    'Tiền thưởng',
+    'Kinh doanh',
+    'Đầu tư',
+    'Tiền lãi',
+    'Được cho/Tặng',
+    'Bán đồ',
+    'Tiền thuê nhà',
+    'Thu nợ',
+    'Làm thêm',
+    'Trợ cấp',
+    'Hoàn tiền',
+    'Thu khác',
+  ];
+
+  /// Lấy danh sách danh mục thu nhập (mặc định + tự tạo có isIncome = true)
+  Future<List<CategoryModel>> getIncomeCategories() async {
+    final result = <CategoryModel>[
+      for (final name in defaultIncomeNames)
+        CategoryModel(
+          id: 'income_$name',
+          name: name,
+          iconCode: CategoryUtils.getCategoryIcon(name).codePoint,
+          isIncome: true,
+          isDefault: true,
+        ),
+    ];
+    try {
+      final user = await _userRepo.getUser();
+      final customCats = user?.customCategories ?? [];
+      for (int i = 0; i < customCats.length; i++) {
+        final item = customCats[i];
+        if (item is! Map || item['isIncome'] != true) continue;
+        final name = (item['name'] as String?)?.trim() ?? '';
+        if (name.isEmpty ||
+            result.any((c) => c.name.toLowerCase() == name.toLowerCase())) {
+          continue;
+        }
+        result.add(
+          CategoryModel(
+            id: 'custom_income_${name}_$i',
+            name: name,
+            iconCode: item['iconCode'] is num
+                ? (item['iconCode'] as num).toInt()
+                : Icons.category_outlined.codePoint,
+            isIncome: true,
+            isCustom: true,
+          ),
+        );
+      }
+    } catch (_) {}
+    return result;
+  }
+
   /// Lắng nghe danh sách danh mục chi tiêu thay đổi theo Stream của User
   Stream<List<CategoryModel>> watchExpenseCategories({
     bool includeAllOption = true,
