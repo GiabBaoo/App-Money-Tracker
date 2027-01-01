@@ -307,5 +307,114 @@ void main() {
       // initial (2M) + 10M - 3.5M = 8.5M
       expect(trueBalance, equals(8500000.0));
     });
+
+    test('TC-METR-06: calculateCategoryTotals trả về total, count, max, sharePct đúng thứ tự', () {
+      final txs = [
+        TransactionModel(
+          id: 'c1', uid: 'u1', type: 'expense', category: 'Ăn uống',
+          categoryIconCode: 1, amount: 100000, date: DateTime(2026, 10, 1),
+        ),
+        TransactionModel(
+          id: 'c2', uid: 'u1', type: 'expense', category: 'Ăn uống',
+          categoryIconCode: 1, amount: 200000, date: DateTime(2026, 10, 2),
+        ),
+        TransactionModel(
+          id: 'c3', uid: 'u1', type: 'expense', category: 'Di chuyển',
+          categoryIconCode: 2, amount: 700000, date: DateTime(2026, 10, 3),
+        ),
+        TransactionModel(
+          id: 'c4', uid: 'u1', type: 'expense', category: 'Tiết kiệm',
+          categoryIconCode: 3, amount: 500000, date: DateTime(2026, 10, 4), goalId: 'g1',
+        ),
+        TransactionModel(
+          id: 'c5', uid: 'u1', type: 'expense', category: 'Chuyển tiền',
+          categoryIconCode: 4, amount: 300000, date: DateTime(2026, 10, 5), transferId: 't1',
+        ),
+      ];
+
+      final cats = FinancialCalculationService.calculateCategoryTotals(txs, income: false);
+      expect(cats.length, 2);
+      expect(cats[0].category, 'Di chuyển');
+      expect(cats[0].total, 700000);
+      expect(cats[0].count, 1);
+      expect(cats[0].max, 700000);
+      expect(cats[0].sharePct, closeTo(70.0, 1e-9));
+      expect(cats[1].category, 'Ăn uống');
+      expect(cats[1].total, 300000);
+      expect(cats[1].count, 2);
+      expect(cats[1].max, 200000);
+      expect(cats[1].sharePct, closeTo(30.0, 1e-9));
+    });
+
+    test('TC-METR-07: calculateDailyTotals nhóm theo ngày lịch local, sắp xếp tăng dần và round-trip JSON', () {
+      final txs = [
+        TransactionModel(
+          id: 'd1', uid: 'u1', type: 'expense', category: 'Ăn uống',
+          categoryIconCode: 1, amount: 50000, date: DateTime(2026, 10, 5, 19, 0),
+        ),
+        TransactionModel(
+          id: 'd2', uid: 'u1', type: 'income', category: 'Lương',
+          categoryIconCode: 2, amount: 1000000, date: DateTime(2026, 10, 1, 9, 0),
+        ),
+        TransactionModel(
+          id: 'd3', uid: 'u1', type: 'expense', category: 'Ăn uống',
+          categoryIconCode: 1, amount: 30000, date: DateTime(2026, 10, 5, 8, 0),
+        ),
+        TransactionModel(
+          id: 'd4', uid: 'u1', type: 'expense', category: 'Ăn uống',
+          categoryIconCode: 1, amount: 99999, date: DateTime(2026, 10, 3), isDeleted: true,
+        ),
+      ];
+
+      final daily = FinancialCalculationService.calculateDailyTotals(txs);
+      expect(daily.length, 2);
+      expect(daily[0].date, DateTime(2026, 10, 1));
+      expect(daily[0].income, 1000000);
+      expect(daily[0].expense, 0);
+      expect(daily[1].date, DateTime(2026, 10, 5));
+      expect(daily[1].expense, 80000);
+
+      final roundTrip = DailyTotal.fromJson(daily[1].toJson());
+      expect(roundTrip.date, daily[1].date);
+      expect(roundTrip.expense, daily[1].expense);
+      expect(roundTrip.income, daily[1].income);
+    });
+
+    test('TC-METR-08: calculateSpendingBehavior tính đúng kỳ quá khứ, hiện tại và tương lai', () {
+      final start = DateTime(2026, 5, 1);
+      final end = DateTime(2026, 5, 31, 23, 59, 59, 999);
+      final txs = [
+        TransactionModel(
+          id: 'b1', uid: 'u1', type: 'expense', category: 'Ăn uống',
+          categoryIconCode: 1, amount: 100000, date: DateTime(2026, 5, 4), time: '07:30', // Mon
+        ),
+        TransactionModel(
+          id: 'b2', uid: 'u1', type: 'expense', category: 'Mua sắm',
+          categoryIconCode: 2, amount: 300000, date: DateTime(2026, 5, 9), time: '14:00', // Sat
+        ),
+      ];
+
+      final past = FinancialCalculationService.calculateSpendingBehavior(
+        txs, start: start, end: end, now: DateTime(2026, 6, 5),
+      );
+      expect(past.elapsedDays, 31);
+      expect(past.dailyAverageExpense, closeTo(400000 / 31, 1e-9));
+      expect(past.weekendExpenseSharePct, closeTo(75.0, 1e-9));
+      expect(past.noSpendDays, 29);
+      expect(past.peakExpenseDay, DateTime(2026, 5, 9));
+      expect(past.expenseByTimeOfDay['morning'], 100000);
+      expect(past.expenseByTimeOfDay['afternoon'], 300000);
+
+      final ongoing = FinancialCalculationService.calculateSpendingBehavior(
+        txs, start: start, end: end, now: DateTime(2026, 5, 10),
+      );
+      expect(ongoing.elapsedDays, 10);
+
+      final future = FinancialCalculationService.calculateSpendingBehavior(
+        txs, start: start, end: end, now: DateTime(2026, 4, 20),
+      );
+      expect(future.elapsedDays, 0);
+      expect(future.dailyAverageExpense, 0);
+    });
   });
 }

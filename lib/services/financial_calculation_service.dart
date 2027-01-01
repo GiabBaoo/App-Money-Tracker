@@ -31,6 +31,80 @@ class FinancialPeriodMetrics {
   );
 }
 
+/// Tổng theo danh mục (giao dịch hoạt động).
+class CategoryTotal {
+  final String category;
+  final double total;
+  final int count;
+  final double max;
+  final double sharePct;
+  const CategoryTotal({
+    required this.category,
+    required this.total,
+    required this.count,
+    required this.max,
+    this.sharePct = 0.0,
+  });
+}
+
+/// Thu/chi hoạt động của một ngày.
+class DailyTotal {
+  final DateTime date;
+  final double income;
+  final double expense;
+  const DailyTotal({
+    required this.date,
+    required this.income,
+    required this.expense,
+  });
+
+  static String _formatDate(DateTime d) =>
+      '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  Map<String, dynamic> toJson() => {
+    'date': _formatDate(date),
+    'income': income.roundToDouble(),
+    'expense': expense.roundToDouble(),
+  };
+
+  factory DailyTotal.fromJson(Map<String, dynamic> json) {
+    final raw = json['date']?.toString() ?? '';
+    final parsed = DateTime.tryParse(raw) ?? DateTime(1970, 1, 1);
+    return DailyTotal(
+      date: DateTime(parsed.year, parsed.month, parsed.day),
+      income: (json['income'] as num?)?.toDouble() ?? 0.0,
+      expense: (json['expense'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
+}
+
+/// Các chỉ số hành vi chi tiêu theo kỳ (dùng chung cho FinancialReport).
+class SpendingBehaviorMetrics {
+  final int elapsedDays;
+  final double dailyAverageExpense;
+  final DateTime? peakExpenseDay;
+  final double peakExpenseAmount;
+  final int noSpendDays;
+  final double averageExpenseTransaction;
+  final Map<int, double> expenseByWeekday;
+  final double weekendExpenseSharePct;
+  final Map<String, double> expenseByTimeOfDay;
+  final List<DailyTotal> dailyTotals;
+
+  const SpendingBehaviorMetrics({
+    required this.elapsedDays,
+    required this.dailyAverageExpense,
+    required this.peakExpenseDay,
+    required this.peakExpenseAmount,
+    required this.noSpendDays,
+    required this.averageExpenseTransaction,
+    required this.expenseByWeekday,
+    required this.weekendExpenseSharePct,
+    required this.expenseByTimeOfDay,
+    required this.dailyTotals,
+  });
+}
+
 /// Dữ liệu phân loại tài sản ròng (Net Worth Breakdown)
 class NetWorthMetrics {
   final double netWorth; // Tổng tài sản ròng
@@ -82,8 +156,11 @@ class FinancialCalculationService {
     for (final tx in transactions) {
       if (tx.isDeleted) continue;
 
-      if (filterMonth != null && tx.date.month != filterMonth) continue;
-      if (filterYear != null && tx.date.year != filterYear) continue;
+      if (filterMonth != null || filterYear != null) {
+        final localDate = tx.date.toLocal();
+        if (filterMonth != null && localDate.month != filterMonth) continue;
+        if (filterYear != null && localDate.year != filterYear) continue;
+      }
 
       // 1. Nếu là giao dịch chuyển tiền nội bộ
       if (tx.isTransfer) {
@@ -202,6 +279,182 @@ class FinancialCalculationService {
       savingsRate: savingsRate,
       transactionCount: count,
     );
+  }
+
+  /// Giao dịch chưa xóa, nằm trong [start, end] (bao gồm 2 đầu, cùng cách lọc của StatisticsScreen).
+  static List<TransactionModel> filterByRange(
+    Iterable<TransactionModel> transactions,
+    DateTime start,
+    DateTime end,
+  ) {
+    return transactions
+        .where(
+          (tx) =>
+              !tx.isDeleted && !tx.date.isBefore(start) && !tx.date.isAfter(end),
+        )
+        .toList();
+  }
+
+  /// Loại chuyển tiền nội bộ, nạp/rút mục tiêu và giao dịch đã xóa.
+  static List<TransactionModel> operationalOnly(
+    Iterable<TransactionModel> transactions,
+  ) {
+    return transactions
+        .where((tx) => !tx.isDeleted && !isAssetReallocation(tx))
+        .toList();
+  }
+
+  /// Tổng theo danh mục của giao dịch hoạt động (thu hoặc chi). Giảm dần theo số tiền.
+  /// Không gồm phí chuyển khoản.
+  static List<CategoryTotal> calculateCategoryTotals(
+    Iterable<TransactionModel> transactions, {
+    required bool income,
+    String currency = 'VND',
+  }) {
+    final totals = <String, double>{};
+    final counts = <String, int>{};
+    final maxes = <String, double>{};
+    for (final tx in operationalOnly(transactions)) {
+      if (tx.isIncome != income) continue;
+      final c = tx.category;
+      totals[c] = FinancePrecision.add(
+        totals[c] ?? 0.0,
+        tx.amount,
+        currency: currency,
+      );
+      counts[c] = (counts[c] ?? 0) + 1;
+      if (tx.amount > (maxes[c] ?? 0.0)) maxes[c] = tx.amount;
+    }
+    double grandTotal = 0.0;
+    for (final v in totals.values) {
+      grandTotal = FinancePrecision.add(grandTotal, v, currency: currency);
+    }
+    final list = totals.entries
+        .map(
+          (e) => CategoryTotal(
+            category: e.key,
+            total: e.value,
+            count: counts[e.key]!,
+            max: maxes[e.key] ?? 0.0,
+            sharePct: grandTotal > 0 ? e.value / grandTotal * 100 : 0.0,
+          ),
+        )
+        .toList()
+      ..sort((a, b) {
+        final c = b.total.compareTo(a.total);
+        return c != 0 ? c : a.category.compareTo(b.category);
+      });
+    return list;
+  }
+
+  /// Thu/chi hoạt động theo từng ngày (chỉ ngày có phát sinh), tăng dần theo ngày.
+  static List<DailyTotal> calculateDailyTotals(
+    Iterable<TransactionModel> transactions, {
+    String currency = 'VND',
+  }) {
+    final inc = <DateTime, double>{};
+    final exp = <DateTime, double>{};
+    for (final tx in operationalOnly(transactions)) {
+      final localDate = tx.date.toLocal();
+      final day = DateTime(localDate.year, localDate.month, localDate.day);
+      final m = tx.isIncome ? inc : exp;
+      m[day] = FinancePrecision.add(m[day] ?? 0.0, tx.amount, currency: currency);
+    }
+    final days = {...inc.keys, ...exp.keys}.toList()..sort();
+    return days
+        .map(
+          (d) => DailyTotal(date: d, income: inc[d] ?? 0.0, expense: exp[d] ?? 0.0),
+        )
+        .toList();
+  }
+
+  /// Chỉ số hành vi chi tiêu trong kỳ [start, end].
+  /// Giữ nguyên định nghĩa [dailyAverageExpense] = tổng chi hoạt động / số ngày lịch [elapsedDays].
+  static SpendingBehaviorMetrics calculateSpendingBehavior(
+    Iterable<TransactionModel> transactions, {
+    required DateTime start,
+    required DateTime end,
+    DateTime? now,
+    String currency = 'VND',
+  }) {
+    final current = (now ?? DateTime.now()).toLocal();
+    final localStart = start.toLocal();
+    final localEnd = end.toLocal();
+    final operating = operationalOnly(transactions);
+    final expenses = operating.where((t) => !t.isIncome).toList();
+
+    final startDay = DateTime(localStart.year, localStart.month, localStart.day);
+    final endDay = DateTime(localEnd.year, localEnd.month, localEnd.day);
+    final totalDays = endDay.difference(startDay).inDays + 1;
+    int elapsed = totalDays < 0 ? 0 : totalDays;
+    if (!current.isBefore(localStart) && !current.isAfter(localEnd)) {
+      final currentDay = DateTime(current.year, current.month, current.day);
+      elapsed = currentDay.difference(startDay).inDays + 1;
+    } else if (current.isBefore(localStart)) {
+      elapsed = 0;
+    }
+
+    final daily = calculateDailyTotals(operating, currency: currency);
+    final expenseDays = daily.where((d) => d.expense > 0).toList();
+    DailyTotal? peak;
+    for (final d in expenseDays) {
+      if (peak == null || d.expense > peak.expense) peak = d;
+    }
+
+    final sum = expenses.fold<double>(
+      0.0,
+      (s, t) => FinancePrecision.add(s, t.amount, currency: currency),
+    );
+
+    final byWeekday = <int, double>{for (var i = 1; i <= 7; i++) i: 0.0};
+    final byTod = <String, double>{
+      'morning': 0.0,
+      'afternoon': 0.0,
+      'evening': 0.0,
+      'night': 0.0,
+      'unknown': 0.0,
+    };
+    for (final t in expenses) {
+      final wd = t.date.toLocal().weekday;
+      byWeekday[wd] = FinancePrecision.add(
+        byWeekday[wd]!,
+        t.amount,
+        currency: currency,
+      );
+      final k = _timeOfDayBucket(t.time);
+      byTod[k] = FinancePrecision.add(byTod[k]!, t.amount, currency: currency);
+    }
+    final weekend = FinancePrecision.add(
+      byWeekday[6] ?? 0.0,
+      byWeekday[7] ?? 0.0,
+      currency: currency,
+    );
+
+    return SpendingBehaviorMetrics(
+      elapsedDays: elapsed,
+      dailyAverageExpense: elapsed > 0 ? sum / elapsed : 0.0,
+      peakExpenseDay: peak?.date,
+      peakExpenseAmount: peak?.expense ?? 0.0,
+      noSpendDays: elapsed > expenseDays.length
+          ? elapsed - expenseDays.length
+          : 0,
+      averageExpenseTransaction: expenses.isEmpty ? 0.0 : sum / expenses.length,
+      expenseByWeekday: Map.unmodifiable(byWeekday),
+      weekendExpenseSharePct: sum > 0 ? weekend / sum * 100 : 0.0,
+      expenseByTimeOfDay: Map.unmodifiable(byTod),
+      dailyTotals: List.unmodifiable(daily),
+    );
+  }
+
+  static String _timeOfDayBucket(String time) {
+    final m = RegExp(r'^(\d{1,2}):(\d{2})').firstMatch(time.trim());
+    if (m == null) return 'unknown';
+    final h = int.parse(m.group(1)!);
+    if (h < 0 || h > 23) return 'unknown';
+    if (h >= 5 && h < 11) return 'morning';
+    if (h >= 11 && h < 17) return 'afternoon';
+    if (h >= 17 && h < 22) return 'evening';
+    return 'night';
   }
 
   /// Tính toán Tổng tài sản ròng (Net Worth) và phân loại cơ cấu tài sản

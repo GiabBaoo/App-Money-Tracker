@@ -616,6 +616,7 @@ class TransactionRepository with OwnedTableOps {
     required DateTime startDate,
     required DateTime endDate,
     String? type,
+    bool includeDeleted = false,
   }) async {
     final uid = session.uidOrNull;
     if (uid == null) return const [];
@@ -632,9 +633,11 @@ class TransactionRepository with OwnedTableOps {
       999,
     );
 
+    final deletedClause =
+        includeDeleted ? '' : ' AND (isDeleted IS NULL OR isDeleted = 0)';
     final whereClause = type != null
-        ? 'uid = ? AND (isDeleted IS NULL OR isDeleted = 0) AND date >= ? AND date <= ? AND type = ?'
-        : 'uid = ? AND (isDeleted IS NULL OR isDeleted = 0) AND date >= ? AND date <= ?';
+        ? 'uid = ?$deletedClause AND date >= ? AND date <= ? AND type = ?'
+        : 'uid = ?$deletedClause AND date >= ? AND date <= ?';
     final whereArgs = type != null
         ? [
             uid,

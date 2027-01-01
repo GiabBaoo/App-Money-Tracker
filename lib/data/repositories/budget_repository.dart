@@ -59,6 +59,31 @@ class BudgetRepository with OwnedTableOps {
     }
   }
 
+  /// Lấy danh sách ngân sách thô từ SQLite (không query lại transactions).
+  /// Dùng cho [FinancialReportLoader] để tránh đọc lặp bảng transactions.
+  Future<List<BudgetModel>> getRawBudgets({int? month, int? year}) async {
+    final uid = session.uidOrNull;
+    if (uid == null) return [];
+
+    final targetMonth = month ?? DateTime.now().month;
+    final targetYear = year ?? DateTime.now().year;
+
+    try {
+      final db = await _dbHelper.database;
+      final maps = await db.query(
+        'budgets',
+        where:
+            'uid = ? AND month = ? AND year = ? AND (isDeleted IS NULL OR isDeleted = 0)',
+        whereArgs: [uid, targetMonth, targetYear],
+        orderBy: 'createdAt DESC',
+      );
+      return maps.map((m) => BudgetModel.fromSqlite(m)).toList();
+    } catch (e) {
+      debugPrint('BudgetRepository.getRawBudgets error: $e');
+      return [];
+    }
+  }
+
   Future<List<BudgetModel>> getBudgetsWithSpent({int? month, int? year}) async {
     final uid = session.uidOrNull;
     if (uid == null) return [];
