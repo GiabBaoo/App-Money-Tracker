@@ -94,6 +94,7 @@ class _ExportReportScreenState extends State<ExportReportScreen> {
   ReportExportFormat _selectedFormat = ReportExportFormat.pdf;
   DateTimeRange? _customDateRange;
   bool _isLoading = false;
+  bool _isExportSheetOpen = false;
 
   String _fmtDate(DateTime date) {
     final d = date.day.toString().padLeft(2, '0');
@@ -344,10 +345,13 @@ class _ExportReportScreenState extends State<ExportReportScreen> {
     required String savedPath,
     required bool isEmptyPeriod,
   }) async {
+    if (_isExportSheetOpen || !mounted) return;
+    _isExportSheetOpen = true;
     final isVi = LanguageScope.of(context).isVietnamese;
-    await MonoBottomSheet.show(
-      context: context,
-      builder: (sheetContext) {
+    try {
+      await MonoBottomSheet.show(
+        context: context,
+        builder: (sheetContext) {
         return Padding(
           padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
           child: Column(
@@ -480,7 +484,10 @@ class _ExportReportScreenState extends State<ExportReportScreen> {
           ),
         );
       },
-    );
+      );
+    } finally {
+      _isExportSheetOpen = false;
+    }
   }
 
   void _showToast(String message, {bool isError = false}) {

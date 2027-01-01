@@ -21,6 +21,7 @@ import 'package:money_tracker_app/services/financial_report_builder.dart';
 import 'package:money_tracker_app/services/financial_report_loader.dart';
 import 'package:money_tracker_app/services/language_service.dart';
 import 'package:money_tracker_app/services/report_export_service.dart';
+import 'package:money_tracker_app/widgets/mono_bottom_sheet.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -280,13 +281,45 @@ FinancialReport _sampleReport({
   );
 }
 
-Widget _wrapScreen(Widget child) {
+Widget _wrapScreen(Widget child, {ThemeData? theme}) {
   return LanguageScope(
     service: LanguageService.instance,
     child: MaterialApp(
-      theme: AppTheme.lightTheme,
+      theme: theme ?? AppTheme.lightTheme,
       home: child,
     ),
+  );
+}
+
+void _expectSingleBottomSheetWithSingleHandle(WidgetTester tester) {
+  final sheetFinder = find.byType(BottomSheet);
+  expect(sheetFinder, findsOneWidget);
+  final sheetWidget = tester.widget<BottomSheet>(sheetFinder);
+  expect(sheetWidget.showDragHandle, isFalse);
+
+  expect(find.byKey(const Key('mono_bottom_sheet_drag_handle')), findsOneWidget);
+
+  // Đếm mọi widget drag handle dạng viên thuốc kích thước 38x4.5 đang render trong cây.
+  final pillHandles = find.byWidgetPredicate((widget) {
+    if (widget is Container) {
+      final constraints = widget.constraints;
+      return constraints != null &&
+          constraints.minWidth == 38 &&
+          constraints.maxWidth == 38 &&
+          constraints.minHeight == 4.5 &&
+          constraints.maxHeight == 4.5;
+    }
+    return false;
+  });
+  expect(pillHandles, findsOneWidget);
+
+  // Đảm bảo vẫn giữ SafeArea bên trong MonoBottomSheetContainer.
+  expect(
+    find.descendant(
+      of: find.byType(MonoBottomSheetContainer),
+      matching: find.byType(SafeArea),
+    ),
+    findsOneWidget,
   );
 }
 
@@ -588,6 +621,7 @@ void main() {
       expect(savedRecords.last.format, ReportExportFormat.pdf);
       expect(ascii.decode(savedRecords.last.bytes.sublist(0, 5)), '%PDF-');
       expect(find.text('Mở/Xem trước PDF'), findsOneWidget);
+      _expectSingleBottomSheetWithSingleHandle(tester);
 
       // Tap chia sẻ bị hủy -> hiện thông báo info hủy, truyền đúng MIME type
       await tester.tap(find.text('Chia sẻ file'));
@@ -600,11 +634,12 @@ void main() {
       );
       expect(find.text('Đã hủy chia sẻ tệp.'), findsOneWidget);
 
-      // Đóng bottom sheet
-      Navigator.of(tester.element(find.text('Chia sẻ file'))).pop();
+      // Đóng bottom sheet bằng Back button (maybePop)
+      await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
 
-      // 2. Export Excel, CSV, JSON lần lượt
+      // 2. Export Excel, CSV, JSON lần lượt (repeated export flows)
       for (final fmt in [
         ReportExportFormat.excel,
         ReportExportFormat.csv,
@@ -621,9 +656,15 @@ void main() {
         expect(savedRecords.last.fileName, 'report_01_05_2026_to_15_05_2026.${fmt.extension}');
         // Nút xem trước PDF chỉ hiển thị cho PDF
         expect(find.text('Mở/Xem trước PDF'), findsNothing);
+        _expectSingleBottomSheetWithSingleHandle(tester);
 
-        Navigator.of(tester.element(find.text('Chia sẻ file'))).pop();
+        // Đóng bottom sheet bằng vuốt xuống (swipe-to-dismiss)
+        await tester.drag(
+          find.byKey(const Key('mono_bottom_sheet_drag_handle')),
+          const Offset(0, 300),
+        );
         await tester.pumpAndSettle();
+        expect(find.byType(BottomSheet), findsNothing);
       }
 
       expect(loader.loadRangeCalls, 4);
@@ -872,6 +913,44 @@ void main() {
       await tester.pump(const Duration(seconds: 4));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Dark theme cũng chỉ hiển thị đúng 1 BottomSheet drag handle sau khi xuất thành công', (tester) async {
+      await tester.pumpWidget(
+        _wrapScreen(
+          ExportReportScreen(
+            reportLoader: _FakeReportLoader(
+              (start, end, now) async => _sampleReport(
+                start: start,
+                end: end,
+                now: now ?? fixedNow,
+              ),
+            ),
+            exportService: _SpyReportExportService(),
+            nowProvider: () => fixedNow,
+            saveFileHandler: ({required bytes, required fileName, required format}) async =>
+                '/mock/Download/$fileName',
+            saveTempFileHandler: ({required bytes, required fileName}) async =>
+                File('/tmp/$fileName'),
+          ),
+          theme: AppTheme.darkTheme,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('export_format_xlsx')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('export_report_submit_button')));
+      await tester.tap(find.byKey(const Key('export_report_submit_button')));
+      await tester.pumpAndSettle();
+
+      _expectSingleBottomSheetWithSingleHandle(tester);
+      expect(find.text('Chia sẻ file'), findsOneWidget);
+
+      await tester.binding.handlePopRoute();
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
     });
   });
 }

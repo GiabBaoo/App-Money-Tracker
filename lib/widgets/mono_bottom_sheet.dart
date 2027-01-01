@@ -22,6 +22,9 @@ class MonoBottomSheet {
       isDismissible: isDismissible,
       enableDrag: enableDrag,
       useSafeArea: useSafeArea,
+      // AppTheme bật BottomSheetThemeData.showDragHandle = true nên cần tắt
+      // ở route mặc định để tránh vẽ trùng với handle của MonoBottomSheetContainer.
+      showDragHandle: false,
       barrierColor: barrierColor ?? Colors.black.withValues(alpha: 0.55),
       backgroundColor: Colors.transparent,
       elevation: 0,
@@ -81,6 +84,7 @@ class MonoBottomSheetContainer extends StatelessWidget {
                 const SizedBox(height: 10),
                 Center(
                   child: Container(
+                    key: const Key('mono_bottom_sheet_drag_handle'),
                     width: 38,
                     height: 4.5,
                     decoration: BoxDecoration(
