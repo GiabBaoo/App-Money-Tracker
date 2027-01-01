@@ -20,6 +20,7 @@ TransactionModel _tx(
   String description = '',
   String? transferId,
   String? goalId,
+  String walletId = 'w_vnd',
 }) => TransactionModel(
   id: id,
   uid: 'u1',
@@ -32,6 +33,7 @@ TransactionModel _tx(
   description: description,
   transferId: transferId,
   goalId: goalId,
+  walletId: walletId,
 );
 
 num? _readNum(CellValue? value) => switch (value) {
@@ -160,6 +162,7 @@ void main() {
             _tx('pe1', 'expense', 300000, DateTime(2026, 4, 2), category: 'Ăn uống'),
           ],
       previousRange: prevRange,
+      walletCurrencies: const {'w_vnd': 'VND'},
       now: now,
     );
   }
@@ -381,6 +384,7 @@ void main() {
         start: range.start,
         end: range.end,
         budgets: budgets,
+        walletCurrencies: const {'w_vnd': 'VND'},
         now: now,
       );
       final jsonMap = jsonDecode(service.buildJsonString(report)) as Map<String, dynamic>;

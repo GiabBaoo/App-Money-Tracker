@@ -1,3 +1,4 @@
+import '../core/session/session_manager.dart';
 import '../data/repositories/budget_repository.dart';
 import '../data/repositories/goal_repository.dart';
 import '../data/repositories/transaction_repository.dart';
@@ -24,6 +25,9 @@ class FinancialReportLoader {
 
   /// Báo cáo một tháng (mặc định tháng hiện tại).
   Future<FinancialReport> loadMonth({int? year, int? month}) async {
+    // Yêu cầu phiên đăng nhập hợp lệ để không trả về báo cáo rỗng giả khi chưa có UID.
+    SessionManager.instance.requireUid();
+
     final now = DateTime.now();
     final y = year ?? now.year;
     final m = month ?? now.month;
@@ -38,7 +42,8 @@ class FinancialReportLoader {
     );
     final budgets = await _budgets.getRawBudgets(month: m, year: y);
     final goals = await _goals.getAllGoals();
-    final wallets = await _wallets.getWallets();
+    // Gồm cả ví đã xóa mềm còn trong SQLite để xác minh đúng tiền tệ lịch sử và không nuốt lỗi DB.
+    final wallets = await _wallets.getAllWallets(includeDeleted: true);
     final walletCurrencies = {
       for (final w in wallets) w.id: w.currency,
     };

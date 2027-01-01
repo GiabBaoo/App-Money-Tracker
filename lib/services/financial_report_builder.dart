@@ -9,6 +9,22 @@ import '../models/transaction_model.dart';
 import '../utils/finance_precision.dart';
 import 'financial_calculation_service.dart';
 
+/// Lỗi xác minh tiền tệ khi lập báo cáo tài chính (ví dụ: thiếu ánh xạ ví,
+/// giao dịch không gắn `walletId`, hoặc không tìm thấy ví để xác nhận VND).
+class ReportCurrencyValidationException extends StateError {
+  final String transactionId;
+  final String walletId;
+
+  ReportCurrencyValidationException({
+    required this.transactionId,
+    required this.walletId,
+    required String message,
+  }) : super(message);
+
+  @override
+  String toString() => 'ReportCurrencyValidationException: $message';
+}
+
 /// Lắp ráp [FinancialReport] từ dữ liệu đã có. Hàm thuần (không I/O), mọi phép tính
 /// tiền đi qua [FinancialCalculationService].
 class FinancialReportBuilder {
@@ -215,13 +231,39 @@ class FinancialReportBuilder {
     Map<String, String> walletCurrencies,
     String reportCurrency,
   ) {
-    if (walletCurrencies.isEmpty) return;
+    if (transactions.isEmpty) return;
+    if (walletCurrencies.isEmpty) {
+      final firstTx = transactions.first;
+      throw ReportCurrencyValidationException(
+        transactionId: firstTx.id,
+        walletId: firstTx.walletId,
+        message:
+            'Không thể xác minh tiền tệ cho giao dịch "${firstTx.id}": '
+            'thiếu danh sách tiền tệ của ví (walletCurrencies rỗng).',
+      );
+    }
     for (final tx in transactions) {
-      if (tx.walletId.isEmpty) continue;
-      final walletCurrency = walletCurrencies[tx.walletId]?.trim().toUpperCase();
-      if (walletCurrency != null &&
-          walletCurrency.isNotEmpty &&
-          walletCurrency != reportCurrency) {
+      final wid = tx.walletId.trim();
+      if (wid.isEmpty) {
+        throw ReportCurrencyValidationException(
+          transactionId: tx.id,
+          walletId: tx.walletId,
+          message:
+              'Không thể xác minh tiền tệ cho giao dịch "${tx.id}": '
+              'giao dịch không gắn ví (walletId rỗng) và không có nguồn tiền tệ thay thế đáng tin cậy.',
+        );
+      }
+      final walletCurrency = walletCurrencies[wid]?.trim().toUpperCase();
+      if (walletCurrency == null || walletCurrency.isEmpty) {
+        throw ReportCurrencyValidationException(
+          transactionId: tx.id,
+          walletId: wid,
+          message:
+              'Không thể xác minh tiền tệ cho giao dịch "${tx.id}": '
+              'không tìm thấy tiền tệ của ví "$wid" trong danh mục ví.',
+        );
+      }
+      if (walletCurrency != reportCurrency) {
         throw UnsupportedError(
           'Không thể gộp giao dịch ví tiền tệ $walletCurrency vào báo cáo $reportCurrency (MVP chỉ hỗ trợ VND)',
         );

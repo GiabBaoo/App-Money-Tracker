@@ -20,6 +20,7 @@ TransactionModel _tx(
   String description = '',
   String? transferId,
   String? goalId,
+  String walletId = 'w_vnd',
 }) => TransactionModel(
   id: id,
   uid: 'u1',
@@ -32,6 +33,7 @@ TransactionModel _tx(
   description: description,
   transferId: transferId,
   goalId: goalId,
+  walletId: walletId,
 );
 
 Map<String, List<List<dynamic>>> _parseSections(String csvWithBom) {
@@ -180,6 +182,7 @@ void main() {
             ),
           ],
       previousRange: prevRange,
+      walletCurrencies: const {'w_vnd': 'VND'},
       now: now,
     );
   }

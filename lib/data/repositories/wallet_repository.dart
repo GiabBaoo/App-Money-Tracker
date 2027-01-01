@@ -24,6 +24,8 @@ class WalletRepository with OwnedTableOps {
   factory WalletRepository() => _instance;
 
   final DatabaseHelper _dbHelper = DatabaseHelper();
+  late final Future<DatabaseExecutor> Function() _dbProvider;
+  final bool _isForTesting;
   final _uuid = const Uuid();
 
   final _changeStream = StreamController<void>.broadcast();
@@ -34,7 +36,8 @@ class WalletRepository with OwnedTableOps {
 
   String? get currentUid => session.uidOrNull;
 
-  WalletRepository._internal() {
+  WalletRepository._internal() : _isForTesting = false {
+    _dbProvider = () => _dbHelper.database;
     session.changes.listen((_) {
       _cachedWallets = [];
       _notifyChanged();
@@ -44,6 +47,12 @@ class WalletRepository with OwnedTableOps {
     });
     _loadAndEmitWallets();
   }
+
+  @visibleForTesting
+  WalletRepository.forTesting({
+    required Future<DatabaseExecutor> Function() dbProvider,
+  }) : _dbProvider = dbProvider,
+       _isForTesting = true;
 
   @Deprecated('UID lấy từ SessionManager; không còn tác dụng')
   void setUid(String uid) {
@@ -1339,12 +1348,30 @@ class WalletRepository with OwnedTableOps {
     })().asBroadcastStream(onCancel: (sub) => sub.cancel());
   }
 
+  /// Lấy toàn bộ ví của phiên hiện tại (mặc định gồm cả ví đã xóa mềm để đối chiếu
+  /// tiền tệ lịch sử khi lập báo cáo). Không nuốt lỗi truy vấn/parse để tránh trả về
+  /// dữ liệu thiếu hoặc cache cũ.
+  Future<List<WalletModel>> getAllWallets({bool includeDeleted = true}) async {
+    final uid = session.uidOrNull;
+    if (uid == null) return const [];
+    final db = await _dbProvider();
+    final rows = await db.query(
+      'wallets',
+      where: includeDeleted
+          ? 'uid = ?'
+          : 'uid = ? AND (isDeleted IS NULL OR isDeleted = 0)',
+      whereArgs: [uid],
+      orderBy: 'isDefault DESC, createdAt ASC',
+    );
+    return rows.map((r) => WalletModel.fromSqlite(r)).toList();
+  }
+
   /// Lấy danh sách ví một lần
   Future<List<WalletModel>> getWallets() async {
     final uid = session.uidOrNull;
     if (uid == null) return const []; // fail-closed READ
     try {
-      final db = await _dbHelper.database;
+      final db = await _dbProvider();
       final rows = await db.query(
         'wallets',
         where: 'uid = ? AND (isDeleted IS NULL OR isDeleted = 0)',
@@ -1354,8 +1381,8 @@ class WalletRepository with OwnedTableOps {
 
       final list = rows.map((r) => WalletModel.fromSqlite(r)).toList();
 
-      // Tự chữa dữ liệu cũ nếu phát hiện != 1 ví mặc định
-      if (list.isNotEmpty && !_isHealingDefault) {
+      // Tự chữa dữ liệu cũ nếu phát hiện != 1 ví mặc định (chỉ khi chạy trên Database thật có transaction)
+      if (list.isNotEmpty && !_isHealingDefault && db is Database) {
         final defaultCount = list.where((w) => w.isDefault).length;
         if (defaultCount != 1) {
           _isHealingDefault = true;
@@ -1379,7 +1406,9 @@ class WalletRepository with OwnedTableOps {
                   .map((r) => WalletModel.fromSqlite(r))
                   .toList();
               _cachedWallets = healedList;
-              unawaited(SyncService().syncAll());
+              if (!_isForTesting) {
+                unawaited(SyncService().syncAll());
+              }
               return healedList;
             }
           } finally {

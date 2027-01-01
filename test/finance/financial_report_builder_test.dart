@@ -19,7 +19,7 @@ TransactionModel tx(
   String? goalId,
   String? groupId,
   String source = 'personal',
-  String walletId = '',
+  String walletId = 'w_vnd',
   bool deleted = false,
   String? location,
   double? latitude,
@@ -86,7 +86,11 @@ void main() {
     year: 2026,
   );
 
-  FinancialReport build({List<TransactionModel>? t, DateTime? n}) =>
+  FinancialReport build({
+    List<TransactionModel>? t,
+    DateTime? n,
+    Map<String, String> wallets = const {'w_vnd': 'VND'},
+  }) =>
       FinancialReportBuilder.build(
         transactions: t ?? txs,
         start: range.start,
@@ -95,6 +99,7 @@ void main() {
         goals: [goal],
         previousTransactions: txs,
         previousRange: FinancialReportBuilder.monthRange(2026, 4),
+        walletCurrencies: wallets,
         now: n ?? now,
       );
 
@@ -422,6 +427,176 @@ void main() {
       expect(ok.summary.totalExpense, 100000);
     });
 
+    group('xác minh tiền tệ ví chặt chẽ (Phase B hardening)', () {
+      test('1. walletCurrencies rỗng bị chặn khi có giao dịch hoạt động, nhưng hợp lệ khi kỳ rỗng', () {
+        expect(
+          () => FinancialReportBuilder.build(
+            transactions: [
+              tx('v1', 'expense', 100000, DateTime(2026, 5, 5), walletId: 'w_vnd'),
+            ],
+            start: range.start,
+            end: range.end,
+            walletCurrencies: const {},
+            now: now,
+          ),
+          throwsA(
+            isA<ReportCurrencyValidationException>()
+                .having((e) => e.transactionId, 'transactionId', 'v1'),
+          ),
+        );
+
+        // Kỳ không có giao dịch hoạt động (hoặc chỉ có giao dịch đã xóa mềm) không cộng nhầm tiền tệ.
+        final emptyPeriod = FinancialReportBuilder.build(
+          transactions: [
+            tx('del1', 'expense', 50000, DateTime(2026, 5, 5), walletId: '', deleted: true),
+          ],
+          start: range.start,
+          end: range.end,
+          walletCurrencies: const {},
+          now: now,
+        );
+        expect(emptyPeriod.summary.totalExpense, 0);
+        expect(emptyPeriod.metadata.excludedDeleted, 1);
+      });
+
+      test('2. giao dịch có walletId rỗng bị chặn thay vì ngầm giả định VND', () {
+        expect(
+          () => FinancialReportBuilder.build(
+            transactions: [
+              tx('legacy_empty', 'expense', 100000, DateTime(2026, 5, 5), walletId: ''),
+            ],
+            start: range.start,
+            end: range.end,
+            walletCurrencies: const {'w_vnd': 'VND'},
+            now: now,
+          ),
+          throwsA(
+            isA<ReportCurrencyValidationException>()
+                .having((e) => e.transactionId, 'transactionId', 'legacy_empty')
+                .having((e) => e.walletId, 'walletId', ''),
+          ),
+        );
+      });
+
+      test('3. walletId không tồn tại trong walletCurrencies (hoặc kỳ trước) bị chặn', () {
+        expect(
+          () => FinancialReportBuilder.build(
+            transactions: [
+              tx('orphan_tx', 'expense', 120000, DateTime(2026, 5, 6), walletId: 'w_missing'),
+            ],
+            start: range.start,
+            end: range.end,
+            walletCurrencies: const {'w_vnd': 'VND'},
+            now: now,
+          ),
+          throwsA(
+            isA<ReportCurrencyValidationException>()
+                .having((e) => e.transactionId, 'transactionId', 'orphan_tx')
+                .having((e) => e.walletId, 'walletId', 'w_missing'),
+          ),
+        );
+
+        // Cả giao dịch kỳ trước dùng để tính % thay đổi cũng phải xác minh được tiền tệ.
+        final prevRange = FinancialReportBuilder.monthRange(2026, 4);
+        expect(
+          () => FinancialReportBuilder.build(
+            transactions: [
+              tx('cur_ok', 'expense', 120000, DateTime(2026, 5, 6), walletId: 'w_vnd'),
+            ],
+            previousTransactions: [
+              tx('prev_unknown', 'expense', 80000, DateTime(2026, 4, 10), walletId: 'w_ghost'),
+            ],
+            previousRange: prevRange,
+            start: range.start,
+            end: range.end,
+            walletCurrencies: const {'w_vnd': 'VND'},
+            now: now,
+          ),
+          throwsA(
+            isA<ReportCurrencyValidationException>()
+                .having((e) => e.transactionId, 'transactionId', 'prev_unknown'),
+          ),
+        );
+      });
+
+      test('4. ví được xác nhận VND (kể cả khoảng trắng/chữ thường) lập báo cáo bình thường', () {
+        final report = FinancialReportBuilder.build(
+          transactions: [
+            tx('ok1', 'expense', 75000, DateTime(2026, 5, 10), walletId: 'w_cash'),
+          ],
+          start: range.start,
+          end: range.end,
+          walletCurrencies: const {'w_cash': ' vnd '},
+          now: now,
+        );
+        expect(report.summary.totalExpense, 75000);
+        expect(report.metadata.currency, 'VND');
+      });
+
+      test('5. ví xác nhận khác VND tiếp tục bị từ chối với UnsupportedError', () {
+        expect(
+          () => FinancialReportBuilder.build(
+            transactions: [
+              tx('eur_tx', 'income', 500, DateTime(2026, 5, 10), walletId: 'w_eur'),
+            ],
+            start: range.start,
+            end: range.end,
+            walletCurrencies: const {'w_eur': 'EUR'},
+            now: now,
+          ),
+          throwsA(isA<UnsupportedError>()),
+        );
+      });
+
+      test('6. kịch bản ví đã xóa mềm / dữ liệu cũ theo mô hình dữ liệu thực tế', () {
+        // Ví đã xóa mềm (isDeleted=1) vẫn còn bản ghi trong bảng SQLite `wallets` kèm `currency`:
+        // nếu là VND thì giao dịch tham chiếu ví đó hợp lệ; nếu là USD thì vẫn bị chặn;
+        // nếu ví bị xóa cứng mất khỏi bảng `wallets` thì bị chặn bởi ReportCurrencyValidationException.
+        final softDeletedVndReport = FinancialReportBuilder.build(
+          transactions: [
+            tx('tx_soft_del_wallet', 'expense', 90000, DateTime(2026, 5, 11), walletId: 'w_deleted_vnd'),
+          ],
+          start: range.start,
+          end: range.end,
+          walletCurrencies: const {
+            'w_active': 'VND',
+            'w_deleted_vnd': 'VND',
+          },
+          now: now,
+        );
+        expect(softDeletedVndReport.summary.totalExpense, 90000);
+
+        expect(
+          () => FinancialReportBuilder.build(
+            transactions: [
+              tx('tx_soft_del_usd', 'expense', 50, DateTime(2026, 5, 11), walletId: 'w_deleted_usd'),
+            ],
+            start: range.start,
+            end: range.end,
+            walletCurrencies: const {
+              'w_active': 'VND',
+              'w_deleted_usd': 'USD',
+            },
+            now: now,
+          ),
+          throwsA(isA<UnsupportedError>()),
+        );
+
+        expect(
+          () => FinancialReportBuilder.build(
+            transactions: [
+              tx('tx_hard_del', 'expense', 90000, DateTime(2026, 5, 11), walletId: 'w_hard_deleted'),
+            ],
+            start: range.start,
+            end: range.end,
+            walletCurrencies: const {'w_active': 'VND'},
+            now: now,
+          ),
+          throwsA(isA<ReportCurrencyValidationException>()),
+        );
+      });
+    });
+
     test('đối chiếu đầy đủ FinancialReport với FinancialCalculationService và StatisticsScreen', () {
       final dataset = [
         ...txs,
@@ -433,6 +608,7 @@ void main() {
         end: range.end,
         budgets: [budget('Ăn uống', 200000)],
         goals: [goal],
+        walletCurrencies: const {'w_vnd': 'VND'},
         now: now,
       );
       final inRange = FinancialCalculationService.filterByRange(dataset, range.start, range.end);

@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'ai_config_service.dart';
@@ -241,10 +243,218 @@ class GeminiAiService {
   http.Client? _customClient;
   http.Client get _client => _customClient ??= http.Client();
 
+  @visibleForTesting
+  void setHttpClientForTesting(http.Client? client) {
+    _customClient = client;
+  }
+
   static const String _primaryModel = 'gemini-3.6-flash';
   static const String _fallbackModel = 'gemini-flash-lite-latest';
   static String get primaryModel => _primaryModel;
   static String get fallbackModel => _fallbackModel;
+
+  static bool _isGemini3OrNewer(String model) {
+    final normalized = model.trim().toLowerCase();
+    final match = RegExp(r'^gemini-(\d+)').firstMatch(normalized);
+    if (match == null) return false;
+    final major = int.tryParse(match.group(1)!) ?? 0;
+    return major >= 3;
+  }
+
+  static bool _isGemini25(String model) =>
+      model.trim().toLowerCase().startsWith('gemini-2.5');
+
+  static bool _isFloatingLatestAlias(String model) =>
+      model.trim().toLowerCase().endsWith('-latest');
+
+  /// Chuẩn hóa lịch sử hội thoại cho Gemini `contents`:
+  /// - Không chèn lượt `model` giả (prefill);
+  /// - Luôn bắt đầu bằng `user`, luân phiên `user` / `model`, và kết thúc bằng câu hiện tại của `user`.
+  @visibleForTesting
+  static List<Map<String, dynamic>> buildConversationContents({
+    required String userPrompt,
+    List<Map<String, String>>? conversationHistory,
+  }) {
+    final promptText = userPrompt.trim();
+    final normalizedTurns = <({String role, String text})>[];
+
+    if (conversationHistory != null && conversationHistory.isNotEmpty) {
+      final recentTurns = conversationHistory.length > 10
+          ? conversationHistory.sublist(conversationHistory.length - 10)
+          : conversationHistory;
+      for (final turn in recentTurns) {
+        final role = turn['role'] == 'user' ? 'user' : 'model';
+        final text = (turn['text'] ?? '').trim();
+        if (text.isEmpty) continue;
+        normalizedTurns.add((role: role, text: text));
+      }
+    }
+
+    // Bỏ các lượt mở đầu của model (ví dụ lời chào UI hoặc đầu cửa sổ cắt lẻ).
+    while (normalizedTurns.isNotEmpty && normalizedTurns.first.role != 'user') {
+      normalizedTurns.removeAt(0);
+    }
+
+    // Nếu caller (như AiAssistantScreen) đã đẩy sẵn câu nói hiện tại vào cuối history thì khử trùng lặp.
+    if (normalizedTurns.isNotEmpty &&
+        normalizedTurns.last.role == 'user' &&
+        normalizedTurns.last.text == promptText) {
+      normalizedTurns.removeLast();
+    }
+
+    normalizedTurns.add((role: 'user', text: promptText));
+
+    // Đảm bảo luân phiên chặt chẽ user <-> model bằng cách gộp các lượt liên tiếp cùng role.
+    final contents = <Map<String, dynamic>>[];
+    for (final turn in normalizedTurns) {
+      if (contents.isNotEmpty && contents.last['role'] == turn.role) {
+        final parts = contents.last['parts'] as List<Map<String, dynamic>>;
+        final prevText = parts.first['text'] as String;
+        parts.first['text'] = '$prevText\n${turn.text}';
+      } else {
+        contents.add({
+          'role': turn.role,
+          'parts': <Map<String, dynamic>>[
+            {'text': turn.text},
+          ],
+        });
+      }
+    }
+    return contents;
+  }
+
+  /// Dựng payload chuẩn dùng `system_instruction` + `contents` sạch (không dùng prefilled model turn).
+  @visibleForTesting
+  static Map<String, dynamic> buildNluRequestPayload({
+    required String systemInstruction,
+    required String userPrompt,
+    List<Map<String, String>>? conversationHistory,
+  }) {
+    return {
+      'system_instruction': {
+        'parts': [
+          {'text': systemInstruction},
+        ],
+      },
+      'contents': buildConversationContents(
+        userPrompt: userPrompt,
+        conversationHistory: conversationHistory,
+      ),
+      'generationConfig': {
+        'temperature': 0.2,
+        'maxOutputTokens': 2048,
+        'responseMimeType': 'application/json',
+        'responseSchema': AiSystemPromptBuilder.geminiResponseSchema,
+        'thinkingConfig': {'thinkingLevel': 'LOW'},
+      },
+    };
+  }
+
+  static dynamic _deepCopyJsonValue(dynamic value) {
+    if (value is Map) {
+      return <String, dynamic>{
+        for (final entry in value.entries)
+          entry.key.toString(): _deepCopyJsonValue(entry.value),
+      };
+    }
+    if (value is List) {
+      return value.map(_deepCopyJsonValue).toList();
+    }
+    return value;
+  }
+
+  /// Điều chỉnh payload tương thích riêng cho từng model ứng viên trong chuỗi fallback:
+  /// - Loại bỏ mọi lượt `model` mở đầu hoặc prefill ở cuối `contents`;
+  /// - Với Gemini 3.x+ (gồm `gemini-3.6-flash`, `gemini-3.8-flash`): bỏ `temperature`/`top_p`/`topP`/`top_k`/`topK`,
+  ///   chuyển `thinkingConfig` sang `thinkingLevel` (không gửi `thinkingBudget`, không gửi `MINIMAL` cho 3.8);
+  /// - Với alias động `*-latest` (như `gemini-flash-lite-latest`): bỏ `temperature`/`top_p` và `thinkingConfig`
+  ///   để tương thích an toàn dù alias trỏ tới dòng nào;
+  /// - Với `gemini-2.5*` cấu hình cũ: giữ `temperature` và dùng `thinkingBudget: 0`;
+  /// - Luôn giữ nguyên `responseMimeType` và `responseSchema`.
+  @visibleForTesting
+  static Map<String, dynamic> buildPayloadForModel(
+    Map<String, dynamic> basePayload, {
+    required String model,
+  }) {
+    final payload =
+        _deepCopyJsonValue(basePayload) as Map<String, dynamic>;
+    final lowerModel = model.trim().toLowerCase();
+
+    final rawContents = payload['contents'];
+    if (rawContents is List) {
+      final sanitized = rawContents
+          .whereType<Map<String, dynamic>>()
+          .toList();
+      final hasExplicitRoles = sanitized.any((c) => c.containsKey('role'));
+      if (hasExplicitRoles) {
+        while (sanitized.length > 1 && sanitized.first['role'] == 'model') {
+          sanitized.removeAt(0);
+        }
+        while (sanitized.length > 1 && sanitized.last['role'] == 'model') {
+          sanitized.removeLast();
+        }
+      }
+      payload['contents'] = sanitized;
+    }
+
+    final rawGenConfig = payload['generationConfig'];
+    if (rawGenConfig is Map<String, dynamic>) {
+      final genConfig = Map<String, dynamic>.from(rawGenConfig);
+      final rawThinking = genConfig['thinkingConfig'];
+      final hadThinking = rawThinking is Map;
+
+      if (_isGemini3OrNewer(lowerModel)) {
+        genConfig
+          ..remove('temperature')
+          ..remove('topP')
+          ..remove('top_p')
+          ..remove('topK')
+          ..remove('top_k');
+        if (hadThinking) {
+          final requestedLevel =
+              (rawThinking['thinkingLevel'] ?? rawThinking['thinking_level'])
+                  ?.toString()
+                  .trim()
+                  .toUpperCase();
+          var effectiveLevel =
+              (requestedLevel != null && requestedLevel.isNotEmpty)
+              ? requestedLevel
+              : 'LOW';
+          if (lowerModel.startsWith('gemini-3.8') &&
+              effectiveLevel == 'MINIMAL') {
+            effectiveLevel = 'LOW';
+          }
+          genConfig['thinkingConfig'] = {'thinkingLevel': effectiveLevel};
+        }
+      } else if (_isFloatingLatestAlias(lowerModel)) {
+        genConfig
+          ..remove('temperature')
+          ..remove('topP')
+          ..remove('top_p')
+          ..remove('topK')
+          ..remove('top_k')
+          ..remove('thinkingConfig');
+      } else if (_isGemini25(lowerModel)) {
+        if (hadThinking) {
+          final rawBudget =
+              rawThinking['thinkingBudget'] ?? rawThinking['thinking_budget'];
+          genConfig['thinkingConfig'] = {
+            'thinkingBudget': rawBudget is int ? rawBudget : 0,
+          };
+        }
+      } else {
+        genConfig.remove('thinkingConfig');
+      }
+
+      if (genConfig.isEmpty) {
+        payload.remove('generationConfig');
+      } else {
+        payload['generationConfig'] = genConfig;
+      }
+    }
+
+    return payload;
+  }
 
   final List<Map<String, String>> _conversationHistory = [];
 
@@ -574,63 +784,12 @@ class GeminiAiService {
         extraContext: sbExtraContext.toString(),
       );
 
-      final List<Map<String, dynamic>> contents = [];
-
-      // System instruction mở đầu
-      contents.add({
-        'role': 'user',
-        'parts': [
-          {'text': '$systemInstruction\n\nBắt đầu cuộc trò chuyện.'},
-        ],
-      });
-      contents.add({
-        'role': 'model',
-        'parts': [
-          {
-            'text':
-                '{"intent": "unknown", "action": "generalChat", "transactions": [], "missingFields": [], "clarifyQuestion": null, "reply": "👋 Chào bạn! Mình là Trợ lý Mono, sẵn sàng đồng hành cùng bạn.\\n\\n• Ghi chép thu chi siêu tốc bằng tin nhắn hoặc giọng nói\\n• Phân tích số dư và báo cáo chi tiêu thông minh\\n\\n🎯 **Gợi ý tiếp theo:** Bạn có thể thử gửi cho mình một khoản chi hôm nay nhé!"}',
-          },
-        ],
-      });
-
-      // Giữ ngữ cảnh các lượt hội thoại gần nhất (Sliding window 8-10 lượt)
       final historyToUse = conversationHistory ?? _conversationHistory;
-      if (historyToUse.isNotEmpty) {
-        final recentTurns = historyToUse.length > 10
-            ? historyToUse.sublist(historyToUse.length - 10)
-            : historyToUse;
-        for (var turn in recentTurns) {
-          final role = turn['role'] == 'user' ? 'user' : 'model';
-          final text = turn['text'] ?? '';
-          if (text.isNotEmpty) {
-            contents.add({
-              'role': role,
-              'parts': [
-                {'text': text},
-              ],
-            });
-          }
-        }
-      }
-
-      // Câu nói hiện tại của người dùng
-      contents.add({
-        'role': 'user',
-        'parts': [
-          {'text': trimmed},
-        ],
-      });
-
-      final bodyPayload = {
-        'contents': contents,
-        'generationConfig': {
-          'temperature': 0.2,
-          'maxOutputTokens': 2048,
-          'responseMimeType': 'application/json',
-          'responseSchema': AiSystemPromptBuilder.geminiResponseSchema,
-          'thinkingConfig': {'thinkingBudget': 0},
-        },
-      };
+      final bodyPayload = buildNluRequestPayload(
+        systemInstruction: systemInstruction,
+        userPrompt: trimmed,
+        conversationHistory: historyToUse,
+      );
 
       // Nâng timeout lên 10.000ms (10 giây) để Gemini 3.6/3.8 Flash xử lý trọn vẹn và thông minh
       final result = await _sendRequest(
@@ -2218,7 +2377,7 @@ Trả lời ngắn gọn, có gạch đầu dòng rõ ràng:
           .post(
             url,
             headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(bodyPayload),
+            body: jsonEncode(buildPayloadForModel(bodyPayload, model: model)),
           )
           .timeout(const Duration(seconds: 25));
 
@@ -2240,7 +2399,9 @@ Trả lời ngắn gọn, có gạch đầu dòng rõ ràng:
             .post(
               fbUrl,
               headers: {'Content-Type': 'application/json'},
-              body: jsonEncode(bodyPayload),
+              body: jsonEncode(
+                buildPayloadForModel(bodyPayload, model: _fallbackModel),
+              ),
             )
             .timeout(const Duration(seconds: 25));
         if (fbResponse.statusCode == 200) {
@@ -2320,7 +2481,7 @@ Quy tắc bắt buộc:
           .post(
             url,
             headers: {'Content-Type': 'application/json'},
-            body: jsonEncode(bodyPayload),
+            body: jsonEncode(buildPayloadForModel(bodyPayload, model: model)),
           )
           .timeout(const Duration(seconds: 15));
 
@@ -2346,7 +2507,9 @@ Quy tắc bắt buộc:
             .post(
               fallbackUrl,
               headers: {'Content-Type': 'application/json'},
-              body: jsonEncode(bodyPayload),
+              body: jsonEncode(
+                buildPayloadForModel(bodyPayload, model: _fallbackModel),
+              ),
             )
             .timeout(const Duration(seconds: 15));
         if (fbResponse.statusCode == 200) {
@@ -2373,18 +2536,39 @@ Quy tắc bắt buộc:
     return null;
   }
 
+  @visibleForTesting
+  Future<AiParsedResult> sendRequestForTesting(
+    Map<String, dynamic> bodyPayload, {
+    Duration timeout = const Duration(seconds: 2),
+    String? apiKeyOverride,
+    String? initialModelOverride,
+    Duration retryDelay = Duration.zero,
+  }) {
+    return _sendRequest(
+      bodyPayload,
+      timeout: timeout,
+      apiKeyOverride: apiKeyOverride,
+      initialModelOverride: initialModelOverride,
+      retryDelay: retryDelay,
+    );
+  }
+
   /// Thực thi request và parse kết quả JSON với cơ chế chuyển model dự phòng thông minh (Multi-Model Failover)
   Future<AiParsedResult> _sendRequest(
     Map<String, dynamic> bodyPayload, {
     Duration timeout = const Duration(seconds: 12),
+    String? apiKeyOverride,
+    String? initialModelOverride,
+    Duration retryDelay = const Duration(milliseconds: 600),
   }) async {
-    final apiKey = _configService.apiKey;
+    final apiKey = apiKeyOverride ?? _configService.apiKey;
     if (apiKey.isEmpty) {
       return AiParsedResult.error('Chưa cấu hình Google Gemini API Key.');
     }
 
-    final initialModel = _configService.modelName.isNotEmpty
-        ? _configService.modelName
+    final configuredModel = initialModelOverride ?? _configService.modelName;
+    final initialModel = configuredModel.isNotEmpty
+        ? configuredModel
         : _primaryModel;
     final candidateModels = <String>[
       initialModel,
@@ -2397,6 +2581,10 @@ Quy tắc bắt buộc:
     String? lastErrorMessage;
 
     for (final currentModel in candidateModels) {
+      final modelPayload = buildPayloadForModel(
+        bodyPayload,
+        model: currentModel,
+      );
       for (int attempt = 0; attempt < 2; attempt++) {
         try {
           final url = Uri.parse(
@@ -2406,7 +2594,7 @@ Quy tắc bắt buộc:
               .post(
                 url,
                 headers: {'Content-Type': 'application/json'},
-                body: jsonEncode(bodyPayload),
+                body: jsonEncode(modelPayload),
               )
               .timeout(timeout);
 
@@ -2438,19 +2626,27 @@ Quy tắc bắt buộc:
           break;
         } catch (e) {
           debugPrint('GeminiAiService: Model $currentModel exception: $e');
-          if (e.toString().contains('TimeoutException')) {
+          final isTimeout =
+              e is TimeoutException || e.toString().contains('TimeoutException');
+          final isSocket =
+              e is SocketException || e.toString().contains('SocketException');
+          final isClientNet =
+              e is http.ClientException ||
+              e.toString().contains('ClientException');
+          if (isTimeout) {
             lastErrorMessage =
                 'Kết nối mạng đang chậm khiến yêu cầu phản hồi lâu hơn thường lệ. Bạn vui lòng thử gửi lại nhé! ⏳';
-          } else if (e.toString().contains('SocketException') ||
-              e.toString().contains('ClientException')) {
+          } else if (isSocket || isClientNet) {
             lastErrorMessage =
                 'Không thể kết nối đến máy chủ AI. Bạn vui lòng kiểm tra lại kết nối WiFi hoặc dữ liệu di động nhé! 🌐';
           } else {
             lastErrorMessage =
                 'Trợ lý Mono đang tạm thời gián đoạn kết nối. Bạn hãy thử lại sau ít giây nhé! ✨';
           }
-          if (attempt == 0 && e.toString().contains('SocketException')) {
-            await Future.delayed(const Duration(milliseconds: 600));
+          if (attempt == 0 && isSocket) {
+            if (retryDelay > Duration.zero) {
+              await Future.delayed(retryDelay);
+            }
             continue;
           }
           break;
