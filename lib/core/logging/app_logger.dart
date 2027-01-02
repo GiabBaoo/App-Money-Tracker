@@ -66,9 +66,16 @@ class AppLogger {
 
   /// Regex nhận diện các key/token nhạy cảm
   static final RegExp _secretRegex = RegExp(
-    r'(password|apiKey|api_key|secret|token|hash|credential)["\s:=]+([^\s,;"]+)',
+    r'(password|apiKey|api_key|x-goog-api-key|authorization|bearer|secret|token|hash|credential)["\s:=]+([^\s,;"]+)',
     caseSensitive: false,
   );
+
+  static final RegExp _queryKeyRegex = RegExp(
+    r'([?&](?:key|api_key|apikey|token|access_token)=)[^&\s"\x27]+',
+    caseSensitive: false,
+  );
+
+  static final RegExp _googleApiKeyRegex = RegExp(r'AIza[0-9A-Za-z\-_]{10,}');
 
   /// Lấy danh sách snapshot bản ghi log trong ring buffer
   static List<DiagnosticLogEntry> get diagnosticLogs =>
@@ -89,10 +96,14 @@ class AppLogger {
       if (name.length <= 2) return '***@$domain.$ext';
       return '${name.substring(0, 2)}***@$domain.$ext';
     });
+    sanitized = sanitized.replaceAllMapped(_queryKeyRegex, (m) {
+      return '${m.group(1)}[REDACTED]';
+    });
     sanitized = sanitized.replaceAllMapped(_secretRegex, (m) {
       final key = m.group(1) ?? '';
       return '$key: [REDACTED]';
     });
+    sanitized = sanitized.replaceAll(_googleApiKeyRegex, '[REDACTED_KEY]');
     return sanitized;
   }
 

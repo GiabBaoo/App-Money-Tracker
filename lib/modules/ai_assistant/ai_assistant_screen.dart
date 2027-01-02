@@ -77,6 +77,7 @@ class _ChatMessage {
   final List<TransactionModel>? savedTransactions;
   final TransferCardData? transferCardData;
   final bool isError;
+  final bool isCloudContext;
 
   _ChatMessage({
     required this.text,
@@ -103,6 +104,7 @@ class _ChatMessage {
     this.savedTransactions,
     this.transferCardData,
     this.isError = false,
+    this.isCloudContext = false,
   }) : time = time ?? DateTime.now();
 }
 
@@ -452,23 +454,35 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
     if (_lastSentText == query &&
         _lastSentTime != null &&
         now.difference(_lastSentTime!).inMilliseconds < 1500) {
-      debugPrint(
-        'AI Assistant: Bỏ qua tin nhắn trùng lặp gửi quá nhanh: "$query"',
-      );
+      debugPrint('AI Assistant: Bỏ qua tin nhắn trùng lặp gửi quá nhanh');
       return;
     }
     _lastSentText = query;
     _lastSentTime = now;
 
+    final isCloudTurn = !_aiConfigService.isLocalAi;
     _inputController.clear();
     setState(() {
-      _messages.add(_ChatMessage(text: query, isUser: true));
+      _messages.add(
+        _ChatMessage(
+          text: query,
+          isUser: true,
+          isCloudContext: isCloudTurn,
+        ),
+      );
       _isLoading = true;
     });
     _scrollToBottom();
 
+    // Khi gửi Cloud Gemini: CHỈ lấy lịch sử từ các lượt Cloud trước đó,
+    // tuyệt đối không gửi tin nhắn đã chat ở chế độ Local lên Google Gemini.
     final textMessages = _messages
-        .where((m) => m.text.isNotEmpty && m.imagePath == null)
+        .where(
+          (m) =>
+              m.text.isNotEmpty &&
+              m.imagePath == null &&
+              (!isCloudTurn || m.isCloudContext),
+        )
         .toList();
     final slidingWindow = textMessages.length > 10
         ? textMessages.sublist(textMessages.length - 10)
@@ -630,6 +644,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
           financialHealthScoreResult: result.financialHealthScoreResult,
           recurringDetectionResult: result.recurringDetectionResult,
           transferCardData: transferCardData,
+          isCloudContext: isCloudTurn && !_aiConfigService.isLocalAi,
         );
 
         // Nếu người dùng nhập/nói ra khoản tiền hoàn chỉnh -> kích hoạt đếm ngược tự động lưu rảnh tay 3s!
@@ -688,6 +703,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
     FinancialHealthScoreResult? financialHealthScoreResult,
     RecurringDetectionResult? recurringDetectionResult,
     TransferCardData? transferCardData,
+    bool isCloudContext = false,
   }) async {
     // Nếu tin nhắn có thẻ giao dịch, thẻ tính năng hoặc ngắn (<= 60 ký tự), hiển thị ngay không cần animation dài
     final hasRichCard =
@@ -731,6 +747,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
               financialHealthScoreResult: financialHealthScoreResult,
               recurringDetectionResult: recurringDetectionResult,
               transferCardData: transferCardData,
+              isCloudContext: isCloudContext,
             ),
           );
         });
@@ -768,6 +785,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
         financialHealthScoreResult: financialHealthScoreResult,
         recurringDetectionResult: recurringDetectionResult,
         transferCardData: transferCardData,
+        isCloudContext: isCloudContext,
       ),
     );
     if (mounted) setState(() {});
@@ -810,6 +828,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
             financialHealthScoreResult: financialHealthScoreResult,
             recurringDetectionResult: recurringDetectionResult,
             transferCardData: transferCardData,
+            isCloudContext: isCloudContext,
           );
         });
         _scrollToBottom();
@@ -943,10 +962,15 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
           });
         }
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
         setState(() => _isLoading = false);
-        TopToast.show(context, '${context.tr('error')}: $e');
+        TopToast.show(
+          context,
+          LanguageService.instance.isVietnamese
+              ? 'Không thể xử lý ảnh hóa đơn lúc này. Vui lòng thử lại.'
+              : 'Could not process the receipt image right now. Please try again.',
+        );
       }
     }
   }

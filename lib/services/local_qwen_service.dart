@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import '../core/session/session_manager.dart';
 import 'ai_config_service.dart';
+import 'ai_log_sanitizer.dart';
 import 'gemini_ai_service.dart';
 import 'ai_financial_context_service.dart';
 import '../utils/category_utils.dart';
@@ -17,18 +20,78 @@ import 'ai_nlu/ai_system_prompt_builder.dart';
 class LocalQwenService {
   static final LocalQwenService _instance = LocalQwenService._internal();
   factory LocalQwenService() => _instance;
-  LocalQwenService._internal();
+  LocalQwenService._internal() {
+    _sessionSub = SessionManager.instance.changes.listen(_onSessionChanged);
+  }
 
   final AiConfigService _configService = AiConfigService();
+  // Giữ subscription duy nhất của singleton.
+  // ignore: unused_field
+  StreamSubscription<SessionSnapshot?>? _sessionSub;
   http.Client? _customClient;
   http.Client get _client => _customClient ??= http.Client();
+  Future<String> Function()? _financialContextProviderForTesting;
+  Future<AiPromptContext> Function(DateTime now)?
+  _promptContextProviderForTesting;
+
+  @visibleForTesting
+  void setHttpClientForTesting(http.Client? client) {
+    _customClient = client;
+  }
+
+  @visibleForTesting
+  void setContextProvidersForTesting({
+    Future<String> Function()? financialContextProvider,
+    Future<AiPromptContext> Function(DateTime now)? promptContextProvider,
+  }) {
+    _financialContextProviderForTesting = financialContextProvider;
+    _promptContextProviderForTesting = promptContextProvider;
+  }
 
   final List<Map<String, String>> _conversationHistory = [];
   AiPromptContext? _lastPromptContext;
-  List<Map<String, String>> get conversationHistory =>
-      List.unmodifiable(_conversationHistory);
+  String? _historyOwnerUid;
+  int _historySessionEpoch = 0;
+
+  void _clearSessionScopedState() {
+    _conversationHistory.clear();
+    _lastPromptContext = null;
+  }
+
+  void _onSessionChanged(SessionSnapshot? snapshot) {
+    if (snapshot == null ||
+        snapshot.uid != _historyOwnerUid ||
+        snapshot.epoch != _historySessionEpoch) {
+      _clearSessionScopedState();
+      _historyOwnerUid = snapshot?.uid;
+      _historySessionEpoch = snapshot?.epoch ?? SessionManager.instance.epoch;
+    }
+  }
+
+  void _syncSessionBoundary() {
+    final currentUid = SessionManager.instance.uidOrNull;
+    final currentEpoch = SessionManager.instance.epoch;
+    if (_historyOwnerUid != currentUid ||
+        (currentUid != null && _historySessionEpoch != currentEpoch) ||
+        (currentUid == null && _historyOwnerUid != null)) {
+      _clearSessionScopedState();
+      _historyOwnerUid = currentUid;
+      _historySessionEpoch = currentEpoch;
+    }
+  }
+
+  bool _isSameSession(String? expectedUid, int expectedEpoch) {
+    return SessionManager.instance.uidOrNull == expectedUid &&
+        SessionManager.instance.epoch == expectedEpoch;
+  }
+
+  List<Map<String, String>> get conversationHistory {
+    _syncSessionBoundary();
+    return List.unmodifiable(_conversationHistory);
+  }
 
   void addToHistory(String role, String text) {
+    _syncSessionBoundary();
     _conversationHistory.add({'role': role, 'text': text});
     if (_conversationHistory.length > 20) {
       _conversationHistory.removeRange(0, _conversationHistory.length - 20);
@@ -36,7 +99,7 @@ class LocalQwenService {
   }
 
   void clearHistory() {
-    _conversationHistory.clear();
+    _clearSessionScopedState();
   }
 
   /// Kiểm tra trạng thái kết nối tới Mô hình Local Qwen 2.5
@@ -104,19 +167,28 @@ class LocalQwenService {
     String prompt, {
     List<Map<String, String>>? conversationHistory,
   }) async {
+    _syncSessionBoundary();
+    final startUid = SessionManager.instance.uidOrNull;
+    final startEpoch = SessionManager.instance.epoch;
+
     final trimmed = prompt.trim();
     if (trimmed.isEmpty) return null;
 
     await _configService.init();
+    if (!_isSameSession(startUid, startEpoch)) return null;
     final model = _configService.localModelName;
     final endpoint = _configService.localEndpoint;
 
     try {
       final now = DateTime.now();
-      final financialContext = await AiFinancialContextService()
-          .buildFinancialContextPrompt();
+      final financialContext = _financialContextProviderForTesting != null
+          ? await _financialContextProviderForTesting!()
+          : await AiFinancialContextService().buildFinancialContextPrompt();
       // Context Injection dùng chung builder với Gemini
-      final promptCtx = await AiPromptContextLoader.load(now: now);
+      final promptCtx = _promptContextProviderForTesting != null
+          ? await _promptContextProviderForTesting!(now)
+          : await AiPromptContextLoader.load(now: now);
+      if (!_isSameSession(startUid, startEpoch)) return null;
       _lastPromptContext = promptCtx;
       final systemPrompt = AiSystemPromptBuilder.build(
         promptCtx,
@@ -153,6 +225,8 @@ class LocalQwenService {
           )
           .timeout(const Duration(milliseconds: 1800));
 
+      if (!_isSameSession(startUid, startEpoch)) return null;
+
       if (res.statusCode == 200) {
         final jsonRes =
             jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
@@ -160,7 +234,9 @@ class LocalQwenService {
 
         if (messageContent.isNotEmpty) {
           final parsed = _parseQwenJsonResponse(messageContent, trimmed);
-          if (parsed != null && parsed.isSuccess) {
+          if (parsed != null &&
+              parsed.isSuccess &&
+              _isSameSession(startUid, startEpoch)) {
             addToHistory('user', trimmed);
             addToHistory('assistant', parsed.aiReply);
             return parsed;
@@ -168,7 +244,10 @@ class LocalQwenService {
         }
       }
     } catch (e) {
-      debugPrint('LocalQwenService: Endpoint unreachable ($e).');
+      AiLogSanitizer.logRedacted(
+        operation: 'local_qwen_query',
+        errorKind: AiLogSanitizer.classifyError(error: e),
+      );
     }
     return null;
   }
@@ -324,8 +403,11 @@ class LocalQwenService {
         needsAmount: needsAmount,
         transferData: transferData,
       );
-    } catch (e) {
-      debugPrint('LocalQwenService: Lỗi parse JSON output: $e');
+    } catch (_) {
+      AiLogSanitizer.logRedacted(
+        operation: 'local_qwen_parse',
+        errorKind: AiErrorKind.parse,
+      );
       return null;
     }
   }

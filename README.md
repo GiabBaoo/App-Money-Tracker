@@ -29,7 +29,7 @@ A modern, offline-first personal and group financial management mobile applicati
 - **Canonical Financial Report & Data Export**: Unified `FinancialReport` model built from SQLite (`FinancialReportLoader` & `FinancialReportBuilder`) and exported via `ReportExportService` to **JSON** (UTF-8, schema-versioned), **CSV** (UTF-8 BOM for Excel), **Excel (.xlsx)** (`Summary`, `Categories`, `Daily Breakdown`, conditional `Budget`), and **PDF**.
 
 ### 5. Smart Utilities & AI Integration
-- **AI Financial Assistant & Vietnamese NLU**: Powered by Google Gemini API with structured Vietnamese NLU parsing (`ai_nlu`), optional local Qwen fallback (`LocalQwenService`), spending habit analysis, and budgeting insights.
+- **AI Financial Assistant & Vietnamese NLU**: Defaults to privacy-first on-device/local Qwen (`LocalQwenService`) and instant offline heuristics, with optional BYOK (Bring Your Own Key) Google Gemini cloud mode (`ai_nlu`) protected by per-UID API key storage and explicit per-feature Cloud AI Consent (default OFF).
 - **Habit-Based Transaction Suggestions**: Smart category and transaction suggestions (`HabitSuggestionService`) backed by indexed local SQLite history.
 - **Voice Input**: Log transactions hands-free using speech-to-text (`speech_to_text`).
 - **Home Screen Widgets**: Quick balance/expense overview directly on the device home screen (`home_widget`).
@@ -128,12 +128,12 @@ test/
    flutter pub get
    ```
 
-3. **Configure API Keys & Optional Place Search Providers**:
-   - Copy the example file to create your local `api_keys.dart` (ignored by Git):
+3. **Configure AI (BYOK) & Optional Place Search Providers**:
+   - **Gemini API Key (BYOK per-UID)**: Do **not** hardcode a shared Gemini API key in `api_keys.dart` or pass it via `--dart-define`. The app defaults to Local AI (`LocalQwenService`) and offline rules. If you want optional Cloud Gemini features, sign in to the app, open **AI Settings**, enter your personal Gemini API key from [Google AI Studio](https://aistudio.google.com/) (stored per UID in `flutter_secure_storage`), switch to Cloud Gemini mode, and grant per-feature Cloud AI Consent.
+   - *(Local build stub)* If `lib/core/constants/api_keys.dart` does not exist locally, copy the empty stub from `lib/core/constants/api_keys.example.dart` and keep `defaultGeminiApiKey = ''`:
      ```bash
      cp lib/core/constants/api_keys.example.dart lib/core/constants/api_keys.dart
      ```
-   - Obtain a Gemini API key from [Google AI Studio](https://aistudio.google.com/) and fill in `defaultGeminiApiKey`.
    - *(Optional)* Copy `.env.example` to `.env` to configure `GOOGLE_PLACES_API_KEY` or `GOONG_API_KEY` for enhanced location autocomplete (defaults to the built-in free multi-source engine when omitted).
 
 4. **Firebase Configuration**:

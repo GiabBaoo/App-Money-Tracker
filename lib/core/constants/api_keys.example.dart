@@ -1,7 +1,14 @@
 /// File mẫu cấu hình API Keys (Được theo dõi trên Git).
-/// Để sử dụng: Copy thành `api_keys.dart` và điền API key cá nhân của bạn.
+///
+/// Chính sách BYOK (Bring Your Own Key) per-UID:
+/// - KHÔNG điền hoặc hardcode Gemini API Key vào source code hay `--dart-define`.
+/// - Mỗi người dùng tự nhập Google Gemini API Key cá nhân tại màn hình
+///   "Cài đặt Trợ lý AI Mono" trong ứng dụng (lưu tách biệt theo từng UID
+///   trong FlutterSecureStorage và chỉ kích hoạt khi người dùng chủ động bật
+///   Cloud Gemini + cấp quyền consent theo từng tính năng).
 class ApiKeys {
-  // Thay thế bằng API Key từ Google AI Studio của bạn:
-  // https://aistudio.google.com/
+  const ApiKeys._();
+
+  /// Luôn để rỗng theo chính sách BYOK per-UID.
   static const String defaultGeminiApiKey = '';
 }

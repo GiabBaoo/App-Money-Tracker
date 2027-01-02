@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../../core/errors/business_exception.dart';
 import '../../services/ai_config_service.dart';
+import '../../services/cloud_ai_consent_service.dart';
 import '../../services/local_qwen_service.dart';
 import '../../services/gemini_ai_service.dart';
 import '../../services/language_service.dart';
@@ -17,6 +19,7 @@ class AiSettingsScreen extends StatefulWidget {
 
 class _AiSettingsScreenState extends State<AiSettingsScreen> {
   final AiConfigService _configService = AiConfigService();
+  final CloudAiConsentService _consentService = CloudAiConsentService();
   final LocalQwenService _localQwenService = LocalQwenService();
   final GeminiAiService _geminiService = GeminiAiService();
 
@@ -32,8 +35,11 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
 
   int _selectedResponseDelayMs = 700;
   int _selectedSilenceMs = 2000;
-  String _selectedEngineMode = 'local_qwen';
+  String _selectedEngineMode = AiConfigService.engineModeLocal;
   String _selectedLocalModel = 'qwen2.5:1.5b';
+  Map<CloudAiFeature, bool> _consentStates = <CloudAiFeature, bool>{
+    for (final feature in CloudAiFeature.values) feature: false,
+  };
 
   @override
   void initState() {
@@ -43,13 +49,47 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
 
   Future<void> _loadConfig() async {
     await _configService.init();
+    final statuses = await _consentService.getAllStatuses();
     _selectedEngineMode = _configService.engineMode;
     _selectedLocalModel = _configService.localModelName;
     _endpointController.text = _configService.localEndpoint;
-    _apiKeyController.text = _configService.apiKey;
+    // Bảo mật F4: KHÔNG đọc lại full API key vào TextField widget; chỉ hiển thị dạng masked.
+    _apiKeyController.clear();
     _selectedResponseDelayMs = _configService.responseDelayMs;
     _selectedSilenceMs = _configService.voiceSilenceDurationMs;
+    _consentStates = Map<CloudAiFeature, bool>.from(statuses);
     if (mounted) setState(() {});
+  }
+
+  Future<void> _toggleConsent(CloudAiFeature feature, bool enable) async {
+    final isVi = LanguageScope.of(context).isVietnamese;
+    try {
+      if (enable) {
+        await _consentService.grant(feature);
+      } else {
+        await _consentService.revoke(feature);
+      }
+      final updated = await _consentService.isGranted(feature);
+      if (mounted) {
+        setState(() => _consentStates[feature] = updated);
+      }
+    } on BusinessException {
+      if (!mounted) return;
+      TopToast.show(
+        context,
+        isVi
+            ? 'Vui lòng đăng nhập tài khoản để thay đổi quyền Cloud AI.'
+            : 'Please sign in to update Cloud AI consent.',
+      );
+    } catch (_) {
+      if (!mounted) return;
+      TopToast.show(
+        context,
+        isVi
+            ? 'Không thể cập nhật trạng thái quyền lúc này.'
+            : 'Could not update consent state right now.',
+      );
+    }
   }
 
   @override
@@ -291,7 +331,11 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
                                         children: [
                                           Expanded(
                                             child: Text(
-                                              'Local AI: Qwen 2.5 1.5B',
+                                              _selectedEngineMode ==
+                                                      AiConfigService
+                                                          .engineModeCloud
+                                                  ? 'Cloud AI: Google Gemini (BYOK)'
+                                                  : 'Local AI: Qwen 2.5 1.5B',
                                               style: TextStyle(
                                                 fontWeight: FontWeight.bold,
                                                 fontSize: 16,
@@ -305,16 +349,35 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
                                               vertical: 3,
                                             ),
                                             decoration: BoxDecoration(
-                                              color: const Color(0xFF10B981)
-                                                  .withValues(
-                                                    alpha: isDark ? 0.25 : 0.15,
-                                                  ),
+                                              color:
+                                                  (_selectedEngineMode ==
+                                                              AiConfigService
+                                                                  .engineModeCloud
+                                                          ? const Color(
+                                                              0xFF2563EB,
+                                                            )
+                                                          : const Color(
+                                                              0xFF10B981,
+                                                            ))
+                                                      .withValues(
+                                                        alpha: isDark
+                                                            ? 0.25
+                                                            : 0.15,
+                                                      ),
                                               borderRadius:
                                                   BorderRadius.circular(10),
                                               border: Border.all(
-                                                color: const Color(
-                                                  0xFF10B981,
-                                                ).withValues(alpha: 0.5),
+                                                color:
+                                                    (_selectedEngineMode ==
+                                                                AiConfigService
+                                                                    .engineModeCloud
+                                                            ? const Color(
+                                                                0xFF2563EB,
+                                                              )
+                                                            : const Color(
+                                                                0xFF10B981,
+                                                              ))
+                                                        .withValues(alpha: 0.5),
                                                 width: 1,
                                               ),
                                             ),
@@ -324,27 +387,48 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
                                                 Container(
                                                   width: 6,
                                                   height: 6,
-                                                  decoration:
-                                                      const BoxDecoration(
-                                                        color: Color(
-                                                          0xFF10B981,
-                                                        ),
-                                                        shape: BoxShape.circle,
-                                                      ),
+                                                  decoration: BoxDecoration(
+                                                    color:
+                                                        _selectedEngineMode ==
+                                                            AiConfigService
+                                                                .engineModeCloud
+                                                        ? const Color(
+                                                            0xFF2563EB,
+                                                          )
+                                                        : const Color(
+                                                            0xFF10B981,
+                                                          ),
+                                                    shape: BoxShape.circle,
+                                                  ),
                                                 ),
                                                 const SizedBox(width: 5),
                                                 Text(
-                                                  '100% Offline',
+                                                  _selectedEngineMode ==
+                                                          AiConfigService
+                                                              .engineModeCloud
+                                                      ? 'Cloud BYOK'
+                                                      : '100% Offline',
                                                   style: TextStyle(
                                                     fontSize: 11,
                                                     fontWeight: FontWeight.w700,
-                                                    color: isDark
-                                                        ? const Color(
-                                                            0xFF4ADE80,
-                                                          )
-                                                        : const Color(
-                                                            0xFF15803D,
-                                                          ),
+                                                    color:
+                                                        _selectedEngineMode ==
+                                                            AiConfigService
+                                                                .engineModeCloud
+                                                        ? (isDark
+                                                              ? const Color(
+                                                                  0xFF93C5FD,
+                                                                )
+                                                              : const Color(
+                                                                  0xFF1D4ED8,
+                                                                ))
+                                                        : (isDark
+                                                              ? const Color(
+                                                                  0xFF4ADE80,
+                                                                )
+                                                              : const Color(
+                                                                  0xFF15803D,
+                                                                )),
                                                   ),
                                                 ),
                                               ],
@@ -354,9 +438,14 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
                                       ),
                                       const SizedBox(height: 6),
                                       Text(
-                                        isVi
-                                            ? 'Trợ lý Mono chạy cục bộ trên thiết bị của bạn. Dữ liệu thu chi, số dư ví không bao giờ rời khỏi điện thoại, tuyệt đối bảo mật và riêng tư.'
-                                            : 'Mono Assistant runs locally on your device. Transaction records and balances never leave your phone, ensuring 100% privacy.',
+                                        _selectedEngineMode ==
+                                                AiConfigService.engineModeCloud
+                                            ? (isVi
+                                                  ? 'Chế độ Cloud Gemini đang bật. Dữ liệu chỉ được gửi tới Google Gemini bằng API Key cá nhân của bạn cho từng tính năng mà bạn chủ động cấp quyền bên dưới.'
+                                                  : 'Cloud Gemini mode is active. Data is sent to Google Gemini using your personal API key only for features you explicitly consent to below.')
+                                            : (isVi
+                                                  ? 'Trợ lý Mono chạy cục bộ trên thiết bị của bạn. Ở chế độ Local AI, dữ liệu không được gửi tới Google Gemini.'
+                                                  : 'Mono Assistant runs locally on your device. In Local AI mode, data is not sent to Google Gemini.'),
                                         style: TextStyle(
                                           fontSize: 12.5,
                                           color:
@@ -879,12 +968,93 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
+                                  SwitchListTile.adaptive(
+                                    contentPadding: EdgeInsets.zero,
+                                    value:
+                                        _selectedEngineMode ==
+                                        AiConfigService.engineModeCloud,
+                                    activeTrackColor: activeMint,
+                                    title: Text(
+                                      isVi
+                                          ? 'Sử dụng Cloud Gemini (BYOK)'
+                                          : 'Enable Cloud Gemini (BYOK)',
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: context.colors.onSurface,
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      isVi
+                                          ? 'Tắt để dùng hoàn toàn Local Qwen 2.5 (không cần API Key và không gửi dữ liệu lên Google).'
+                                          : 'Turn off to stay on Local Qwen 2.5 (no API key or cloud transmission).',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: context.colors.onSurfaceVariant,
+                                      ),
+                                    ),
+                                    onChanged: (enabled) async {
+                                      final nextMode = enabled
+                                          ? AiConfigService.engineModeCloud
+                                          : AiConfigService.engineModeLocal;
+                                      await _configService.setEngineMode(
+                                        nextMode,
+                                      );
+                                      if (!mounted) return;
+                                      setState(() {
+                                        _selectedEngineMode =
+                                            _configService.engineMode;
+                                      });
+                                    },
+                                  ),
+                                  Divider(
+                                    height: 18,
+                                    color: context.dividerColor,
+                                  ),
+                                  if (_configService.requiresApiKeyReentry) ...[
+                                    Container(
+                                      width: double.infinity,
+                                      padding: const EdgeInsets.all(10),
+                                      margin: const EdgeInsets.only(bottom: 10),
+                                      decoration: BoxDecoration(
+                                        color: const Color(
+                                          0xFFF59E0B,
+                                        ).withValues(alpha: 0.14),
+                                        borderRadius: BorderRadius.circular(10),
+                                        border: Border.all(
+                                          color: const Color(
+                                            0xFFF59E0B,
+                                          ).withValues(alpha: 0.45),
+                                        ),
+                                      ),
+                                      child: Text(
+                                        isVi
+                                            ? 'API Key từ phiên bản cũ đã được gỡ bỏ để tách biệt theo tài khoản. Vui lòng nhập lại Gemini API Key cá nhân của bạn.'
+                                            : 'Legacy global API key was cleared for per-account isolation. Please re-enter your personal Gemini API key.',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: context.colors.onSurface,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
                                   Text(
                                     isVi
-                                        ? 'Bạn có thể nhập Google Gemini API Key làm phương án dự phòng khi cần so sánh hiệu năng:'
-                                        : 'You can enter a Google Gemini API Key as a fallback benchmark:',
+                                        ? 'Trạng thái Key tài khoản hiện tại: ${_configService.getMaskedApiKey()}'
+                                        : 'Current account key status: ${_configService.getMaskedApiKey()}',
                                     style: TextStyle(
                                       fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: context.colors.onSurface,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    isVi
+                                        ? 'Nhập Google Gemini API Key cá nhân (lưu riêng theo tài khoản, không hiển thị lại đầy đủ sau khi lưu):'
+                                        : 'Enter your personal Google Gemini API Key (stored per account, never shown in full again):',
+                                    style: TextStyle(
+                                      fontSize: 12,
                                       color: context.colors.onSurfaceVariant,
                                     ),
                                   ),
@@ -898,8 +1068,8 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
                                     ),
                                     decoration: InputDecoration(
                                       hintText: isVi
-                                          ? 'Dán API Key (AIzaSy...) dự phòng...'
-                                          : 'Paste backup API Key (AIzaSy...)...',
+                                          ? 'Dán Gemini API Key cá nhân mới...'
+                                          : 'Paste new personal Gemini API Key...',
                                       hintStyle: TextStyle(
                                         color: context.colors.onSurfaceVariant
                                             .withValues(alpha: 0.6),
@@ -944,7 +1114,9 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
                                     ),
                                   ),
                                   const SizedBox(height: 10),
-                                  Row(
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
                                     children: [
                                       ElevatedButton.icon(
                                         onPressed: _isTestingCloud
@@ -980,19 +1152,41 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
                                           style: const TextStyle(fontSize: 12),
                                         ),
                                       ),
-                                      const SizedBox(width: 8),
                                       ElevatedButton.icon(
                                         onPressed: () async {
-                                          await _configService.setApiKey(
-                                            _apiKeyController.text.trim(),
-                                          );
-                                          if (!context.mounted) return;
-                                          TopToast.show(
-                                            context,
-                                            isVi
-                                                ? 'Đã lưu API Key dự phòng!'
-                                                : 'Backup API Key saved successfully!',
-                                          );
+                                          final trimmed = _apiKeyController.text
+                                              .trim();
+                                          if (trimmed.isEmpty) {
+                                            TopToast.show(
+                                              context,
+                                              isVi
+                                                  ? 'Vui lòng nhập API Key trước khi lưu.'
+                                                  : 'Please enter an API Key before saving.',
+                                            );
+                                            return;
+                                          }
+                                          try {
+                                            await _configService.setApiKey(
+                                              trimmed,
+                                            );
+                                            _apiKeyController.clear();
+                                            if (!context.mounted) return;
+                                            setState(() {});
+                                            TopToast.show(
+                                              context,
+                                              isVi
+                                                  ? 'Đã lưu API Key cá nhân theo tài khoản!'
+                                                  : 'Personal API Key saved for this account!',
+                                            );
+                                          } on BusinessException {
+                                            if (!context.mounted) return;
+                                            TopToast.show(
+                                              context,
+                                              isVi
+                                                  ? 'Vui lòng đăng nhập để lưu API Key.'
+                                                  : 'Please sign in to save an API Key.',
+                                            );
+                                          }
                                         },
                                         style: ElevatedButton.styleFrom(
                                           backgroundColor: activeMint,
@@ -1017,8 +1211,100 @@ class _AiSettingsScreenState extends State<AiSettingsScreen> {
                                           style: const TextStyle(fontSize: 12),
                                         ),
                                       ),
+                                      if (_configService
+                                          .hasStoredKeyForCurrentUser)
+                                        OutlinedButton.icon(
+                                          onPressed: () async {
+                                            await _configService.clearApiKey();
+                                            _apiKeyController.clear();
+                                            if (!context.mounted) return;
+                                            setState(() {});
+                                            TopToast.show(
+                                              context,
+                                              isVi
+                                                  ? 'Đã xóa API Key khỏi tài khoản hiện tại.'
+                                                  : 'API Key removed for current account.',
+                                            );
+                                          },
+                                          style: OutlinedButton.styleFrom(
+                                            foregroundColor:
+                                                context.colors.error,
+                                            side: BorderSide(
+                                              color: context.colors.error
+                                                  .withValues(alpha: 0.45),
+                                            ),
+                                            shape: RoundedRectangleBorder(
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                            ),
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 12,
+                                              vertical: 8,
+                                            ),
+                                          ),
+                                          icon: const Icon(
+                                            Icons.delete_outline_rounded,
+                                            size: 16,
+                                          ),
+                                          label: Text(
+                                            isVi ? 'Xóa Key' : 'Clear Key',
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                        ),
                                     ],
                                   ),
+                                  Divider(
+                                    height: 24,
+                                    color: context.dividerColor,
+                                  ),
+                                  Text(
+                                    isVi
+                                        ? 'Quyền gửi dữ liệu tới Google Gemini (tách theo từng tính năng)'
+                                        : 'Google Gemini Data Consent (per feature)',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: context.colors.onSurface,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    isVi
+                                        ? 'Mặc định tất cả đều TẮT. Bạn có thể bật hoặc thu hồi bất cứ lúc nào độc lập với Điều khoản chung.'
+                                        : 'All options default to OFF. You can grant or revoke each feature independently at any time.',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: context.colors.onSurfaceVariant,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  for (final feature in CloudAiFeature.values)
+                                    SwitchListTile.adaptive(
+                                      contentPadding: EdgeInsets.zero,
+                                      value: _consentStates[feature] ?? false,
+                                      activeTrackColor: activeMint,
+                                      title: Text(
+                                        feature.title(isVietnamese: isVi),
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                          color: context.colors.onSurface,
+                                        ),
+                                      ),
+                                      subtitle: Text(
+                                        feature.disclosure(isVietnamese: isVi),
+                                        style: TextStyle(
+                                          fontSize: 11.5,
+                                          color:
+                                              context.colors.onSurfaceVariant,
+                                          height: 1.35,
+                                        ),
+                                      ),
+                                      onChanged: (enabled) =>
+                                          _toggleConsent(feature, enabled),
+                                    ),
                                 ],
                               ),
                             ),

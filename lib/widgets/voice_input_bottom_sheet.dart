@@ -11,6 +11,7 @@ import '../utils/currency_format_utils.dart';
 import '../utils/page_transitions.dart';
 import '../modules/transaction/add_transaction_screen.dart';
 import '../data/repositories/transaction_repository.dart';
+import '../core/session/session_manager.dart';
 import '../services/auth_service.dart';
 import '../services/gemini_ai_service.dart';
 import '../services/ai_config_service.dart';
@@ -243,10 +244,20 @@ class _VoiceInputBottomSheetState extends State<VoiceInputBottomSheet>
       });
     }
 
-    // 2. Gọi Google AI Studio (Gemini 2.0/3.6 Flash) để phân tích ngữ nghĩa chuẩn xác
+    // 2. Phân tích ngữ nghĩa độc lập (truyền history rỗng để không bao giờ mượn lịch sử phiên cũ)
+    final startUid = SessionManager.instance.uidOrNull;
+    final startEpoch = SessionManager.instance.epoch;
     try {
       if (mounted) setState(() => _isAiProcessing = true);
-      final aiResult = await _geminiService.parseNaturalLanguage(text);
+      final aiResult = await _geminiService.parseNaturalLanguage(
+        text,
+        conversationHistory: const [],
+      );
+      if (SessionManager.instance.uidOrNull != startUid ||
+          SessionManager.instance.epoch != startEpoch) {
+        if (mounted) setState(() => _isAiProcessing = false);
+        return;
+      }
 
       // Nếu là câu lệnh trợ lý thông minh (Chia tiền, Hạn mức, Thủng ví, Dự báo, Lời khuyên, Cố vấn...), chuyển thẳng sang Trợ lý Mono
       if (aiResult.actionType != AiActionType.recordTransaction) {

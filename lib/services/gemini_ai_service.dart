@@ -6,7 +6,10 @@ import 'package:http/http.dart' as http;
 import 'ai_config_service.dart';
 import 'ai_action_handler.dart';
 import 'ai_financial_context_service.dart';
+import 'ai_log_sanitizer.dart';
+import 'cloud_ai_consent_service.dart';
 import 'connectivity_service.dart';
+import '../core/session/session_manager.dart';
 import 'bank_sms_parser_service.dart';
 import 'group_bill_split_service.dart';
 import 'financial_advisor_service.dart';
@@ -187,6 +190,8 @@ class AiParsedResult {
   final TransferMoneyData? transferData;
   final bool isSuccess;
   final String? errorMessage;
+  final CloudAiAccessDenialReason? cloudDenialReason;
+  final CloudAiFeature? consentRequiredFeature;
 
   /// Kết quả NLU theo schema mới (null nếu đến từ engine cũ/offline)
   final AiIntent? nluIntent;
@@ -218,6 +223,8 @@ class AiParsedResult {
     this.transferData,
     this.isSuccess = true,
     this.errorMessage,
+    this.cloudDenialReason,
+    this.consentRequiredFeature,
     this.nluIntent,
     this.missingFields = const [],
     this.clarifyQuestion,
@@ -232,20 +239,91 @@ class AiParsedResult {
       errorMessage: message,
     );
   }
+
+  factory AiParsedResult.cloudAccessDenied({
+    required CloudAiAccessDenialReason reason,
+    required CloudAiFeature feature,
+    required String message,
+  }) {
+    return AiParsedResult(
+      aiReply: message,
+      transactions: [],
+      isSuccess: false,
+      errorMessage: message,
+      cloudDenialReason: reason,
+      consentRequiredFeature: feature,
+    );
+  }
+}
+
+/// Kết quả có kiểu cho phiên âm giọng nói Cloud Gemini (giữ tương thích `transcribeAudio`).
+class CloudTranscriptionResult {
+  final String? text;
+  final CloudAiAccessDenialReason? denialReason;
+
+  const CloudTranscriptionResult({this.text, this.denialReason});
+
+  bool get isDenied => denialReason != null;
 }
 
 class GeminiAiService {
   static final GeminiAiService _instance = GeminiAiService._internal();
   factory GeminiAiService() => _instance;
-  GeminiAiService._internal();
+  GeminiAiService._internal() {
+    _sessionSub = SessionManager.instance.changes.listen(_onSessionChanged);
+    _configService.addListener(_onConfigChanged);
+  }
 
   final AiConfigService _configService = AiConfigService();
+  final CloudAiConsentService _consentService = CloudAiConsentService();
+  // Giữ subscription duy nhất của singleton.
+  // ignore: unused_field
+  StreamSubscription<SessionSnapshot?>? _sessionSub;
   http.Client? _customClient;
   http.Client get _client => _customClient ??= http.Client();
+  bool Function()? _isOnlineProviderForTesting;
+  Future<String> Function()? _financialContextProviderForTesting;
+  Future<AiPromptContext> Function(DateTime now)?
+  _promptContextProviderForTesting;
+
+  bool get _isOnline =>
+      _isOnlineProviderForTesting?.call() ?? ConnectivityService().isOnline;
 
   @visibleForTesting
   void setHttpClientForTesting(http.Client? client) {
     _customClient = client;
+  }
+
+  @visibleForTesting
+  void setOnlineProviderForTesting(bool Function()? provider) {
+    _isOnlineProviderForTesting = provider;
+  }
+
+  @visibleForTesting
+  void setContextProvidersForTesting({
+    Future<String> Function()? financialContextProvider,
+    Future<AiPromptContext> Function(DateTime now)? promptContextProvider,
+  }) {
+    _financialContextProviderForTesting = financialContextProvider;
+    _promptContextProviderForTesting = promptContextProvider;
+  }
+
+  /// Tạo URI chuẩn cho Gemini `generateContent` — TUYỆT ĐỐI không chứa API key ở query string.
+  @visibleForTesting
+  static Uri buildGeminiGenerateContentUri(String model) {
+    return Uri.https(
+      'generativelanguage.googleapis.com',
+      '/v1beta/models/${model.trim()}:generateContent',
+    );
+  }
+
+  /// Header chuẩn theo tài liệu chính thức Gemini REST API (`x-goog-api-key`).
+  @visibleForTesting
+  static Map<String, String> buildGeminiHeaders(String apiKey) {
+    return <String, String>{
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey.trim(),
+    };
   }
 
   static const String _primaryModel = 'gemini-3.6-flash';
@@ -457,14 +535,68 @@ class GeminiAiService {
   }
 
   final List<Map<String, String>> _conversationHistory = [];
+  String? _historyOwnerUid;
+  int _historySessionEpoch = 0;
+  String _historyEngineMode = AiConfigService.engineModeLocal;
 
   /// Ngữ cảnh đã tiêm ở lượt gọi gần nhất — dùng để hậu kiểm categoryId/walletId
   AiPromptContext? _lastPromptContext;
   String? _lastUserText;
-  List<Map<String, String>> get conversationHistory =>
-      List.unmodifiable(_conversationHistory);
+
+  void _clearSessionScopedState() {
+    _conversationHistory.clear();
+    _lastPromptContext = null;
+    _lastUserText = null;
+  }
+
+  void _onConfigChanged() {
+    final mode = _configService.engineMode;
+    if (mode != _historyEngineMode) {
+      // Đổi chế độ Local <-> Cloud: xóa sạch lịch sử cũ để tuyệt đối không gửi
+      // nội dung đã trò chuyện ở Local lên Google Gemini.
+      _clearSessionScopedState();
+      _historyEngineMode = mode;
+    }
+  }
+
+  void _onSessionChanged(SessionSnapshot? snapshot) {
+    if (snapshot == null ||
+        snapshot.uid != _historyOwnerUid ||
+        snapshot.epoch != _historySessionEpoch) {
+      _clearSessionScopedState();
+      _historyOwnerUid = snapshot?.uid;
+      _historySessionEpoch = snapshot?.epoch ?? SessionManager.instance.epoch;
+      _historyEngineMode = _configService.engineMode;
+    }
+  }
+
+  void _syncSessionBoundary() {
+    final currentUid = SessionManager.instance.uidOrNull;
+    final currentEpoch = SessionManager.instance.epoch;
+    final currentMode = _configService.engineMode;
+    if (_historyOwnerUid != currentUid ||
+        (currentUid != null && _historySessionEpoch != currentEpoch) ||
+        (currentUid == null && _historyOwnerUid != null) ||
+        _historyEngineMode != currentMode) {
+      _clearSessionScopedState();
+      _historyOwnerUid = currentUid;
+      _historySessionEpoch = currentEpoch;
+      _historyEngineMode = currentMode;
+    }
+  }
+
+  bool _isSameSession(String? expectedUid, int expectedEpoch) {
+    return SessionManager.instance.uidOrNull == expectedUid &&
+        SessionManager.instance.epoch == expectedEpoch;
+  }
+
+  List<Map<String, String>> get conversationHistory {
+    _syncSessionBoundary();
+    return List.unmodifiable(_conversationHistory);
+  }
 
   void addToHistory(String role, String text) {
+    _syncSessionBoundary();
     _conversationHistory.add({'role': role, 'text': text});
     if (_conversationHistory.length > 20) {
       _conversationHistory.removeRange(0, _conversationHistory.length - 20);
@@ -472,13 +604,89 @@ class GeminiAiService {
   }
 
   void clearHistory() {
-    _conversationHistory.clear();
+    _clearSessionScopedState();
   }
 
-  /// Kiểm tra kết nối tới Gemini API với cơ chế tự động chuyển model dự phòng
+  /// Kiểm tra cổng bảo mật Cloud AI (fail-closed):
+  /// UID hợp lệ -> không ở Local mode -> consent tính năng ON -> mạng -> BYOK key.
+  Future<CloudAiAccessDenialReason?> _checkCloudAccess({
+    required CloudAiFeature feature,
+    bool requireOnline = true,
+    String? apiKeyOverride,
+    String? expectedUid,
+    int? expectedEpoch,
+  }) async {
+    final currentUid = SessionManager.instance.uidOrNull;
+    if (currentUid == null) {
+      return CloudAiAccessDenialReason.unauthenticated;
+    }
+    if (expectedUid != null &&
+        expectedEpoch != null &&
+        !SessionManager.instance.isStillValid(expectedEpoch, expectedUid)) {
+      return CloudAiAccessDenialReason.unauthenticated;
+    }
+
+    await _configService.init();
+    if (_configService.isLocalAi) {
+      return CloudAiAccessDenialReason.localModeActive;
+    }
+
+    final granted = await _consentService.isGranted(feature);
+    if (!granted) {
+      return CloudAiAccessDenialReason.consentNotGranted;
+    }
+
+    if (expectedUid != null &&
+        expectedEpoch != null &&
+        !SessionManager.instance.isStillValid(expectedEpoch, expectedUid)) {
+      return CloudAiAccessDenialReason.unauthenticated;
+    }
+
+    if (requireOnline && !_isOnline) {
+      return CloudAiAccessDenialReason.offline;
+    }
+
+    final key = (apiKeyOverride != null && apiKeyOverride.trim().isNotEmpty)
+        ? apiKeyOverride.trim()
+        : _configService.apiKey;
+    if (key.isEmpty) {
+      return CloudAiAccessDenialReason.missingApiKey;
+    }
+
+    return null;
+  }
+
+  static String cloudAccessDenialMessage(
+    CloudAiAccessDenialReason reason,
+    CloudAiFeature feature,
+  ) {
+    switch (reason) {
+      case CloudAiAccessDenialReason.unauthenticated:
+        return 'Vui lòng đăng nhập tài khoản để sử dụng tính năng Cloud AI.';
+      case CloudAiAccessDenialReason.localModeActive:
+        return 'Ứng dụng đang chạy chế độ Local AI (Qwen 2.5) nên không gửi dữ liệu lên Google Gemini. Hãy chuyển sang Cloud Gemini và cấp quyền trong Cài đặt AI nếu bạn muốn dùng tính năng này.';
+      case CloudAiAccessDenialReason.consentNotGranted:
+        switch (feature) {
+          case CloudAiFeature.receiptOcr:
+            return 'Bạn chưa cấp quyền gửi ảnh hóa đơn lên Google Gemini (OCR). Hãy bật quyền Quét hóa đơn Cloud trong Cài đặt AI nếu muốn sử dụng.';
+          case CloudAiFeature.voice:
+            return 'Bạn chưa cấp quyền gửi âm thanh lên Google Gemini (Voice). Hãy bật quyền Giọng nói Cloud trong Cài đặt AI hoặc dùng nhận diện giọng nói của thiết bị.';
+          case CloudAiFeature.chat:
+            return 'Bạn chưa cấp quyền gửi nội dung trò chuyện lên Google Gemini. Hãy bật quyền Mono AI Chat Cloud trong Cài đặt AI hoặc tiếp tục dùng Local AI.';
+          case CloudAiFeature.financialInsights:
+            return 'Bạn chưa cấp quyền gửi dữ liệu tổng hợp ẩn danh lên Google Gemini cho Phân tích tài chính.';
+        }
+      case CloudAiAccessDenialReason.missingApiKey:
+        return 'Tài khoản hiện tại chưa cấu hình Google Gemini API Key cá nhân (BYOK). Vui lòng nhập Key trong Cài đặt AI.';
+      case CloudAiAccessDenialReason.offline:
+        return 'Thiết bị đang ngoại tuyến. Vui lòng kiểm tra kết nối Internet để sử dụng Cloud AI.';
+    }
+  }
+
+  /// Kiểm tra kết nối tới Gemini API bằng HTTP header `x-goog-api-key` (không đặt key trên URL).
   Future<bool> testConnection({String? customApiKey}) async {
-    final key = (customApiKey != null && customApiKey.isNotEmpty)
-        ? customApiKey
+    final key = (customApiKey != null && customApiKey.trim().isNotEmpty)
+        ? customApiKey.trim()
         : _configService.apiKey;
     if (key.isEmpty) return false;
 
@@ -486,13 +694,11 @@ class GeminiAiService {
 
     for (final model in modelsToTry) {
       try {
-        final url = Uri.parse(
-          'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key',
-        );
+        final url = buildGeminiGenerateContentUri(model);
         final response = await _client
             .post(
               url,
-              headers: {'Content-Type': 'application/json'},
+              headers: buildGeminiHeaders(key),
               body: jsonEncode({
                 'contents': [
                   {
@@ -506,15 +712,23 @@ class GeminiAiService {
             .timeout(const Duration(seconds: 8));
 
         if (response.statusCode == 200) {
-          debugPrint('Gemini testConnection thành công với model: $model');
           return true;
         }
 
-        debugPrint(
-          'Gemini testConnection thử $model thất bại (${response.statusCode}), chuyển model tiếp theo...',
+        AiLogSanitizer.logRedacted(
+          operation: 'test_connection',
+          model: model,
+          statusCode: response.statusCode,
+          errorKind: AiLogSanitizer.classifyError(
+            statusCode: response.statusCode,
+          ),
         );
       } catch (e) {
-        debugPrint('Gemini testConnection exception với $model: $e');
+        AiLogSanitizer.logRedacted(
+          operation: 'test_connection',
+          model: model,
+          errorKind: AiLogSanitizer.classifyError(error: e),
+        );
       }
     }
     return false;
@@ -526,6 +740,10 @@ class GeminiAiService {
     List<Map<String, String>>? conversationHistory,
     AiTransactionItem? pendingTransaction,
   }) async {
+    _syncSessionBoundary();
+    final startUid = SessionManager.instance.uidOrNull;
+    final startEpoch = SessionManager.instance.epoch;
+
     final trimmed = prompt.trim();
     if (trimmed.isEmpty) {
       return AiParsedResult.error('Vui lòng nhập nội dung.');
@@ -714,17 +932,30 @@ class GeminiAiService {
           '• Kế hoạch phân bổ tài chính & tiền lương (50/30/20): ${salaryAdvice.summaryText}',
         );
       }
-    } catch (e) {
-      debugPrint('GeminiAiService: Lỗi trích xuất ngữ cảnh bổ sung: $e');
+    } catch (_) {
+      AiLogSanitizer.logRedacted(
+        operation: 'extra_context_extract',
+        errorKind: AiErrorKind.unknown,
+      );
+    }
+
+    if (!_isSameSession(startUid, startEpoch)) {
+      return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
     }
 
     // 5. KIỂM TRA CHẾ ĐỘ ENGINE: ƯU TIÊN MÔ HÌNH LOCAL QWEN 2.5 1.5B (ON-DEVICE)
     await _configService.init();
+    if (!_isSameSession(startUid, startEpoch)) {
+      return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
+    }
     if (_configService.isLocalAi) {
       final qwenRes = await LocalQwenService().queryLocalQwen(
         trimmed,
         conversationHistory: conversationHistory,
       );
+      if (!_isSameSession(startUid, startEpoch)) {
+        return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
+      }
 
       if (qwenRes != null && qwenRes.isSuccess) {
         final enrichedRes = AiParsedResult(
@@ -756,26 +987,37 @@ class GeminiAiService {
 
         final dateRes = _applySmartDateTimeGuardrail(enrichedRes, trimmed);
         final finalOutput = _applySmartSemanticGuardrail(dateRes, trimmed);
-        addToHistory('user', trimmed);
-        addToHistory('model', finalOutput.aiReply);
+        if (_isSameSession(startUid, startEpoch)) {
+          addToHistory('user', trimmed);
+          addToHistory('model', finalOutput.aiReply);
+        }
         return finalOutput;
       }
       // Khi không có kết nối tới server Qwen, tiếp tục xuống bên dưới để chạy Instant Offline Engine
     }
 
     // ══════════════════════════════════════════════════════════════════════
-    // A. KHI CHỌN CHẾ ĐỘ CLOUD GEMINI VÀ CÓ API KEY
+    // A. KHI CHỌN CHẾ ĐỘ CLOUD GEMINI: PHẢI VƯỢT QUA CỔNG CONSENT + BYOK + UID
     // ══════════════════════════════════════════════════════════════════════
-    final apiKey = _configService.apiKey;
-    final bool isConnOnline = ConnectivityService().isOnline;
+    final cloudDenial = await _checkCloudAccess(
+      feature: CloudAiFeature.chat,
+      expectedUid: startUid,
+      expectedEpoch: startEpoch,
+    );
 
-    if (!_configService.isLocalAi && isConnOnline && apiKey.isNotEmpty) {
+    if (cloudDenial == null && _isSameSession(startUid, startEpoch)) {
       // 2. Bơm bức tranh tài chính thời gian thực của người dùng vào Prompt
-      final financialContext = await AiFinancialContextService()
-          .buildFinancialContextPrompt();
+      final financialContext = _financialContextProviderForTesting != null
+          ? await _financialContextProviderForTesting!()
+          : await AiFinancialContextService().buildFinancialContextPrompt();
       final nowDt = DateTime.now();
       // Context Injection: danh mục + ví thực tế của user + thời điểm hiện tại
-      final promptCtx = await AiPromptContextLoader.load(now: nowDt);
+      final promptCtx = _promptContextProviderForTesting != null
+          ? await _promptContextProviderForTesting!(nowDt)
+          : await AiPromptContextLoader.load(now: nowDt);
+      if (!_isSameSession(startUid, startEpoch)) {
+        return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
+      }
       _lastPromptContext = promptCtx;
       _lastUserText = trimmed;
       final systemInstruction = AiSystemPromptBuilder.build(
@@ -795,9 +1037,37 @@ class GeminiAiService {
       final result = await _sendRequest(
         bodyPayload,
         timeout: const Duration(seconds: 10),
+        requiredFeature: CloudAiFeature.chat,
+        expectedUid: startUid,
+        expectedEpoch: startEpoch,
       );
 
+      if (!_isSameSession(startUid, startEpoch)) {
+        return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
+      }
+
+      // Nếu consent bị thu hồi hoặc đã tắt Cloud trong lúc request đang chạy:
+      // hủy bỏ hoàn toàn phản hồi, KHÔNG hiển thị, KHÔNG lưu history và KHÔNG fallback.
+      if (result.cloudDenialReason != null) {
+        return result;
+      }
+
       if (result.isSuccess) {
+        // Kiểm tra lần cuối trước khi trả kết quả và ghi history Cloud.
+        final stillAllowed =
+            !_configService.isLocalAi &&
+            await _consentService.isGranted(CloudAiFeature.chat);
+        if (!stillAllowed) {
+          final reason = _configService.isLocalAi
+              ? CloudAiAccessDenialReason.localModeActive
+              : CloudAiAccessDenialReason.consentNotGranted;
+          return AiParsedResult.cloudAccessDenied(
+            reason: reason,
+            feature: CloudAiFeature.chat,
+            message: cloudAccessDenialMessage(reason, CloudAiFeature.chat),
+          );
+        }
+
         // Đính kèm các thẻ dữ liệu chuyên sâu vào kết quả trả về cho UI
         final finalRes = AiParsedResult(
           aiReply: result.aiReply,
@@ -828,24 +1098,35 @@ class GeminiAiService {
         );
         final dateRes = _applySmartDateTimeGuardrail(finalRes, trimmed);
         final finalOutput = _applySmartSemanticGuardrail(dateRes, trimmed);
-        addToHistory('user', trimmed);
-        addToHistory('model', finalOutput.aiReply);
+        if (_isSameSession(startUid, startEpoch) && !_configService.isLocalAi) {
+          addToHistory('user', trimmed);
+          addToHistory('model', finalOutput.aiReply);
+        }
         return finalOutput;
       }
     }
 
+    if (!_isSameSession(startUid, startEpoch)) {
+      return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
+    }
+
     // ══════════════════════════════════════════════════════════════════════
-    // B. KHI NGOẠI TUYẾN HOẶC KHI GEMINI GẶP SỰ CỐ MẠNG (OFFLINE FALLBACK)
+    // B. KHI NGOẠI TUYẾN HOẶC KHI GEMINI BỊ CHẶN / GẶP SỰ CỐ (OFFLINE FALLBACK)
     // ══════════════════════════════════════════════════════════════════════
     final offlineRes = await _handleOfflineFallback(
       trimmed,
       lowerTrimmed,
       pendingTransaction: pendingTransaction,
     );
+    if (!_isSameSession(startUid, startEpoch)) {
+      return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
+    }
     final offlineDateRes = _applySmartDateTimeGuardrail(offlineRes, trimmed);
     final offlineOutput = _applySmartSemanticGuardrail(offlineDateRes, trimmed);
-    addToHistory('user', trimmed);
-    addToHistory('model', offlineOutput.aiReply);
+    if (_isSameSession(startUid, startEpoch)) {
+      addToHistory('user', trimmed);
+      addToHistory('model', offlineOutput.aiReply);
+    }
     return offlineOutput;
   }
 
@@ -2271,15 +2552,26 @@ class GeminiAiService {
   }
 
   /// Nhận diện hóa đơn / biên lai từ hình ảnh (Multimodal Vision)
+  /// Bắt buộc kiểm tra UID, chế độ Cloud, consent `receipt_ocr` và BYOK API key
+  /// TRƯỚC khi encode base64 hoặc tạo HTTP request.
   Future<AiParsedResult> parseReceiptImage(
     Uint8List imageBytes, {
     String mimeType = 'image/jpeg',
   }) async {
-    await _configService.init();
-    final apiKey = _configService.apiKey;
-    if (apiKey.isEmpty) {
-      return AiParsedResult.error(
-        'Chưa có API Key Google AI Studio. Vui lòng cấu hình trong Cài đặt.',
+    _syncSessionBoundary();
+    final startUid = SessionManager.instance.uidOrNull;
+    final startEpoch = SessionManager.instance.epoch;
+
+    final denial = await _checkCloudAccess(
+      feature: CloudAiFeature.receiptOcr,
+      expectedUid: startUid,
+      expectedEpoch: startEpoch,
+    );
+    if (denial != null) {
+      return AiParsedResult.cloudAccessDenied(
+        reason: denial,
+        feature: CloudAiFeature.receiptOcr,
+        message: cloudAccessDenialMessage(denial, CloudAiFeature.receiptOcr),
       );
     }
 
@@ -2330,19 +2622,34 @@ BẮT BUỘC CHỈ TRẢ VỀ DUY NHẤT 1 KHỐI JSON:
       },
     };
 
-    return _sendRequest(bodyPayload, timeout: const Duration(seconds: 15));
+    return _sendRequest(
+      bodyPayload,
+      timeout: const Duration(seconds: 15),
+      requiredFeature: CloudAiFeature.receiptOcr,
+      expectedUid: startUid,
+      expectedEpoch: startEpoch,
+    );
   }
 
-  /// Gửi câu hỏi tư vấn tài chính thông minh
+  /// Gửi câu hỏi tư vấn tài chính thông minh (chỉ chạy Cloud khi có consent Chat + BYOK key)
   Future<String> askFinancialAdvice(
     String userMessage, {
     String contextData = '',
   }) async {
-    await _configService.init();
-    final apiKey = _configService.apiKey;
-    if (apiKey.isEmpty) {
-      return 'Vui lòng cấu hình API Key Google AI Studio trong Cài đặt để sử dụng Trợ lý Mono.';
+    _syncSessionBoundary();
+    final startUid = SessionManager.instance.uidOrNull;
+    final startEpoch = SessionManager.instance.epoch;
+
+    final denial = await _checkCloudAccess(
+      feature: CloudAiFeature.chat,
+      expectedUid: startUid,
+      expectedEpoch: startEpoch,
+    );
+    if (denial != null) {
+      return cloudAccessDenialMessage(denial, CloudAiFeature.chat);
     }
+
+    final apiKey = _configService.apiKey;
 
     final prompt =
         '''
@@ -2370,18 +2677,25 @@ Trả lời ngắn gọn, có gạch đầu dòng rõ ràng:
       final model = _configService.modelName.isNotEmpty
           ? _configService.modelName
           : _primaryModel;
-      final url = Uri.parse(
-        'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey',
-      );
+      final url = buildGeminiGenerateContentUri(model);
       final response = await _client
           .post(
             url,
-            headers: {'Content-Type': 'application/json'},
+            headers: buildGeminiHeaders(apiKey),
             body: jsonEncode(buildPayloadForModel(bodyPayload, model: model)),
           )
           .timeout(const Duration(seconds: 25));
 
       if (response.statusCode == 200) {
+        final postDenial = await _checkCloudAccess(
+          feature: CloudAiFeature.chat,
+          requireOnline: false,
+          expectedUid: startUid,
+          expectedEpoch: startEpoch,
+        );
+        if (postDenial != null) {
+          return cloudAccessDenialMessage(postDenial, CloudAiFeature.chat);
+        }
         final data = jsonDecode(utf8.decode(response.bodyBytes));
         final candidates = data['candidates'] as List?;
         if (candidates != null && candidates.isNotEmpty) {
@@ -2392,19 +2706,35 @@ Trả lời ngắn gọn, có gạch đầu dòng rõ ràng:
           }
         }
       } else if (response.statusCode == 404 && model != _fallbackModel) {
-        final fbUrl = Uri.parse(
-          'https://generativelanguage.googleapis.com/v1beta/models/$_fallbackModel:generateContent?key=$apiKey',
+        // Kiểm tra lại consent/phiên trước khi failover sang model dự phòng.
+        final recheckDenial = await _checkCloudAccess(
+          feature: CloudAiFeature.chat,
+          expectedUid: startUid,
+          expectedEpoch: startEpoch,
         );
+        if (recheckDenial != null) {
+          return cloudAccessDenialMessage(recheckDenial, CloudAiFeature.chat);
+        }
+        final fbUrl = buildGeminiGenerateContentUri(_fallbackModel);
         final fbResponse = await _client
             .post(
               fbUrl,
-              headers: {'Content-Type': 'application/json'},
+              headers: buildGeminiHeaders(_configService.apiKey),
               body: jsonEncode(
                 buildPayloadForModel(bodyPayload, model: _fallbackModel),
               ),
             )
             .timeout(const Duration(seconds: 25));
         if (fbResponse.statusCode == 200) {
+          final postFbDenial = await _checkCloudAccess(
+            feature: CloudAiFeature.chat,
+            requireOnline: false,
+            expectedUid: startUid,
+            expectedEpoch: startEpoch,
+          );
+          if (postFbDenial != null) {
+            return cloudAccessDenialMessage(postFbDenial, CloudAiFeature.chat);
+          }
           final data = jsonDecode(utf8.decode(fbResponse.bodyBytes));
           final candidates = data['candidates'] as List?;
           if (candidates != null && candidates.isNotEmpty) {
@@ -2416,29 +2746,46 @@ Trả lời ngắn gọn, có gạch đầu dòng rõ ràng:
           }
         }
       }
-      return 'Không thể kết nối đến Trợ lý Mono (Mã lỗi: ${response.statusCode}).';
+      final kind = AiLogSanitizer.classifyError(
+        statusCode: response.statusCode,
+      );
+      AiLogSanitizer.logRedacted(
+        operation: 'ask_financial_advice',
+        model: model,
+        statusCode: response.statusCode,
+        errorKind: kind,
+      );
+      return AiLogSanitizer.userSafeErrorMessage(kind);
     } catch (e) {
-      return 'Lỗi khi gọi Trợ lý Mono: $e';
+      final kind = AiLogSanitizer.classifyError(error: e);
+      AiLogSanitizer.logRedacted(
+        operation: 'ask_financial_advice',
+        errorKind: kind,
+      );
+      return AiLogSanitizer.userSafeErrorMessage(kind);
     }
   }
 
-  /// Phiên âm giọng nói trực tiếp từ file âm thanh sang văn bản tiếng Việt bằng Gemini Multimodal Audio.
-  /// Hỗ trợ cực tốt cho các thiết bị nội địa (Redmi/Xiaomi China ROM) không có Google Speech Services.
-  Future<String?> transcribeAudio(
+  /// Phiên âm giọng nói từ file âm thanh qua Gemini Multimodal Audio kèm trạng thái bị chặn có kiểu.
+  /// Bắt buộc kiểm tra UID, chế độ Cloud, consent `voice` và BYOK API key TRƯỚC khi encode base64.
+  Future<CloudTranscriptionResult> transcribeAudioWithResult(
     Uint8List audioBytes, {
     String mimeType = 'audio/mp4',
   }) async {
-    if (!ConnectivityService().isOnline) {
-      debugPrint('GeminiAiService: Mất mạng, bỏ qua transcribeAudio');
-      return null;
-    }
-    await _configService.init();
-    final apiKey = _configService.apiKey;
-    if (apiKey.isEmpty) {
-      debugPrint('GeminiAiService: Không có API key cho transcribeAudio');
-      return null;
+    _syncSessionBoundary();
+    final startUid = SessionManager.instance.uidOrNull;
+    final startEpoch = SessionManager.instance.epoch;
+
+    final denial = await _checkCloudAccess(
+      feature: CloudAiFeature.voice,
+      expectedUid: startUid,
+      expectedEpoch: startEpoch,
+    );
+    if (denial != null) {
+      return CloudTranscriptionResult(denialReason: denial);
     }
 
+    final apiKey = _configService.apiKey;
     final base64Audio = base64Encode(audioBytes);
 
     const promptText = '''
@@ -2474,66 +2821,128 @@ Quy tắc bắt buộc:
       final model = _configService.modelName.isNotEmpty
           ? _configService.modelName
           : _primaryModel;
-      final url = Uri.parse(
-        'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey',
-      );
+      final url = buildGeminiGenerateContentUri(model);
       final response = await _client
           .post(
             url,
-            headers: {'Content-Type': 'application/json'},
+            headers: buildGeminiHeaders(apiKey),
             body: jsonEncode(buildPayloadForModel(bodyPayload, model: model)),
           )
           .timeout(const Duration(seconds: 15));
 
+      if (!_isSameSession(startUid, startEpoch)) {
+        return const CloudTranscriptionResult(
+          denialReason: CloudAiAccessDenialReason.unauthenticated,
+        );
+      }
+
       if (response.statusCode == 200) {
+        final postDenial = await _checkCloudAccess(
+          feature: CloudAiFeature.voice,
+          requireOnline: false,
+          expectedUid: startUid,
+          expectedEpoch: startEpoch,
+        );
+        if (postDenial != null) {
+          return CloudTranscriptionResult(denialReason: postDenial);
+        }
         final data = jsonDecode(utf8.decode(response.bodyBytes));
         final candidates = data['candidates'] as List?;
         if (candidates != null && candidates.isNotEmpty) {
           final parts = candidates[0]['content']?['parts'] as List?;
           if (parts != null && parts.isNotEmpty) {
             String text = (parts[0]['text'] as String? ?? '').trim();
-            if (text == '[SILENCE]' || text.isEmpty) return null;
+            if (text == '[SILENCE]' || text.isEmpty) {
+              return const CloudTranscriptionResult();
+            }
             if (text.startsWith('"') && text.endsWith('"') && text.length > 2) {
               text = text.substring(1, text.length - 1).trim();
             }
-            return text;
+            return CloudTranscriptionResult(text: text);
           }
         }
       } else if (response.statusCode == 404) {
-        final fallbackUrl = Uri.parse(
-          'https://generativelanguage.googleapis.com/v1beta/models/$_fallbackModel:generateContent?key=$apiKey',
+        // Kiểm tra lại consent & phiên trước khi failover sang model dự phòng.
+        final recheckDenial = await _checkCloudAccess(
+          feature: CloudAiFeature.voice,
+          expectedUid: startUid,
+          expectedEpoch: startEpoch,
         );
+        if (recheckDenial != null) {
+          return CloudTranscriptionResult(denialReason: recheckDenial);
+        }
+        final fallbackUrl = buildGeminiGenerateContentUri(_fallbackModel);
         final fbResponse = await _client
             .post(
               fallbackUrl,
-              headers: {'Content-Type': 'application/json'},
+              headers: buildGeminiHeaders(_configService.apiKey),
               body: jsonEncode(
                 buildPayloadForModel(bodyPayload, model: _fallbackModel),
               ),
             )
             .timeout(const Duration(seconds: 15));
+        if (!_isSameSession(startUid, startEpoch)) {
+          return const CloudTranscriptionResult(
+            denialReason: CloudAiAccessDenialReason.unauthenticated,
+          );
+        }
         if (fbResponse.statusCode == 200) {
+          final postFbDenial = await _checkCloudAccess(
+            feature: CloudAiFeature.voice,
+            requireOnline: false,
+            expectedUid: startUid,
+            expectedEpoch: startEpoch,
+          );
+          if (postFbDenial != null) {
+            return CloudTranscriptionResult(denialReason: postFbDenial);
+          }
           final data = jsonDecode(utf8.decode(fbResponse.bodyBytes));
           final candidates = data['candidates'] as List?;
           if (candidates != null && candidates.isNotEmpty) {
             final parts = candidates[0]['content']?['parts'] as List?;
             if (parts != null && parts.isNotEmpty) {
               String text = (parts[0]['text'] as String? ?? '').trim();
-              if (text == '[SILENCE]' || text.isEmpty) return null;
+              if (text == '[SILENCE]' || text.isEmpty) {
+                return const CloudTranscriptionResult();
+              }
               if (text.startsWith('"') &&
                   text.endsWith('"') &&
                   text.length > 2) {
                 text = text.substring(1, text.length - 1).trim();
               }
-              return text;
+              return CloudTranscriptionResult(text: text);
             }
           }
         }
+      } else {
+        AiLogSanitizer.logRedacted(
+          operation: 'transcribe_audio',
+          model: model,
+          statusCode: response.statusCode,
+          errorKind: AiLogSanitizer.classifyError(
+            statusCode: response.statusCode,
+          ),
+        );
       }
     } catch (e) {
-      debugPrint('GeminiAiService: Lỗi transcribeAudio: $e');
+      AiLogSanitizer.logRedacted(
+        operation: 'transcribe_audio',
+        errorKind: AiLogSanitizer.classifyError(error: e),
+      );
     }
-    return null;
+    return const CloudTranscriptionResult();
+  }
+
+  /// Phiên âm giọng nói trực tiếp từ file âm thanh sang văn bản tiếng Việt bằng Gemini Multimodal Audio.
+  Future<String?> transcribeAudio(
+    Uint8List audioBytes, {
+    String mimeType = 'audio/mp4',
+  }) async {
+    final result = await transcribeAudioWithResult(
+      audioBytes,
+      mimeType: mimeType,
+    );
+    return result.text;
   }
 
   @visibleForTesting
@@ -2543,6 +2952,9 @@ Quy tắc bắt buộc:
     String? apiKeyOverride,
     String? initialModelOverride,
     Duration retryDelay = Duration.zero,
+    CloudAiFeature? requiredFeature,
+    String? expectedUid,
+    int? expectedEpoch,
   }) {
     return _sendRequest(
       bodyPayload,
@@ -2550,19 +2962,28 @@ Quy tắc bắt buộc:
       apiKeyOverride: apiKeyOverride,
       initialModelOverride: initialModelOverride,
       retryDelay: retryDelay,
+      requiredFeature: requiredFeature,
+      expectedUid: expectedUid,
+      expectedEpoch: expectedEpoch,
     );
   }
 
-  /// Thực thi request và parse kết quả JSON với cơ chế chuyển model dự phòng thông minh (Multi-Model Failover)
+  /// Thực thi request và parse kết quả JSON với cơ chế chuyển model dự phòng thông minh (Multi-Model Failover).
+  /// - Dùng header `x-goog-api-key` (không đưa key lên URL).
+  /// - Nếu [requiredFeature] được truyền (mọi caller production), tái xác minh phiên + consent
+  ///   + chế độ Cloud TRƯỚC mỗi lần gọi và mỗi lần retry/failover.
   Future<AiParsedResult> _sendRequest(
     Map<String, dynamic> bodyPayload, {
     Duration timeout = const Duration(seconds: 12),
     String? apiKeyOverride,
     String? initialModelOverride,
     Duration retryDelay = const Duration(milliseconds: 600),
+    CloudAiFeature? requiredFeature,
+    String? expectedUid,
+    int? expectedEpoch,
   }) async {
-    final apiKey = apiKeyOverride ?? _configService.apiKey;
-    if (apiKey.isEmpty) {
+    final initialKey = (apiKeyOverride ?? _configService.apiKey).trim();
+    if (initialKey.isEmpty) {
       return AiParsedResult.error('Chưa cấu hình Google Gemini API Key.');
     }
 
@@ -2586,17 +3007,63 @@ Quy tắc bắt buộc:
         model: currentModel,
       );
       for (int attempt = 0; attempt < 2; attempt++) {
-        try {
-          final url = Uri.parse(
-            'https://generativelanguage.googleapis.com/v1beta/models/$currentModel:generateContent?key=$apiKey',
+        // Kiểm tra lại consent, phiên và chế độ Cloud ngay trước MỖI attempt/failover.
+        if (requiredFeature != null) {
+          final denial = await _checkCloudAccess(
+            feature: requiredFeature,
+            requireOnline: false,
+            apiKeyOverride: apiKeyOverride,
+            expectedUid: expectedUid,
+            expectedEpoch: expectedEpoch,
           );
+          if (denial != null) {
+            return AiParsedResult.cloudAccessDenied(
+              reason: denial,
+              feature: requiredFeature,
+              message: cloudAccessDenialMessage(denial, requiredFeature),
+            );
+          }
+        }
+
+        final activeKey = (apiKeyOverride ?? _configService.apiKey).trim();
+        if (activeKey.isEmpty) {
+          return AiParsedResult.error('Chưa cấu hình Google Gemini API Key.');
+        }
+
+        try {
+          final url = buildGeminiGenerateContentUri(currentModel);
           final response = await _client
               .post(
                 url,
-                headers: {'Content-Type': 'application/json'},
+                headers: buildGeminiHeaders(activeKey),
                 body: jsonEncode(modelPayload),
               )
               .timeout(timeout);
+
+          if (expectedUid != null &&
+              expectedEpoch != null &&
+              !_isSameSession(expectedUid, expectedEpoch)) {
+            return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
+          }
+
+          // Kiểm tra lại consent & chế độ Cloud ngay SAU khi nhận phản hồi:
+          // nếu consent bị thu hồi trong lúc request đang bay, hủy bỏ phản hồi hoàn toàn.
+          if (requiredFeature != null) {
+            final postDenial = await _checkCloudAccess(
+              feature: requiredFeature,
+              requireOnline: false,
+              apiKeyOverride: apiKeyOverride,
+              expectedUid: expectedUid,
+              expectedEpoch: expectedEpoch,
+            );
+            if (postDenial != null) {
+              return AiParsedResult.cloudAccessDenied(
+                reason: postDenial,
+                feature: requiredFeature,
+                message: cloudAccessDenialMessage(postDenial, requiredFeature),
+              );
+            }
+          }
 
           if (response.statusCode == 200) {
             final data = jsonDecode(utf8.decode(response.bodyBytes));
@@ -2616,34 +3083,30 @@ Quy tắc bắt buộc:
             return _parseJsonFromAiText(text);
           }
 
-          // Khi gặp 503 (High demand / UNAVAILABLE) hoặc 404 / 429
-          debugPrint(
-            'GeminiAiService: Model $currentModel phản hồi ${response.statusCode}, chuyển model dự phòng tiếp theo...',
+          final kind = AiLogSanitizer.classifyError(
+            statusCode: response.statusCode,
           );
-          lastErrorMessage =
-              'Hệ thống AI hiện đang xử lý nhiều lượt truy vấn. Bạn vui lòng thử lại sau giây lát nhé! 🤖';
-          // Chuyển sang model tiếp theo ngay lập tức, không để người dùng chờ
+          AiLogSanitizer.logRedacted(
+            operation: 'generate_content',
+            model: currentModel,
+            statusCode: response.statusCode,
+            errorKind: kind,
+          );
+          lastErrorMessage = AiLogSanitizer.userSafeErrorMessage(kind);
+          // Nếu lỗi xác thực (401/403), dừng ngay thay vì thử thêm model khác.
+          if (kind == AiErrorKind.auth) {
+            return AiParsedResult.error(lastErrorMessage);
+          }
           break;
         } catch (e) {
-          debugPrint('GeminiAiService: Model $currentModel exception: $e');
-          final isTimeout =
-              e is TimeoutException || e.toString().contains('TimeoutException');
-          final isSocket =
-              e is SocketException || e.toString().contains('SocketException');
-          final isClientNet =
-              e is http.ClientException ||
-              e.toString().contains('ClientException');
-          if (isTimeout) {
-            lastErrorMessage =
-                'Kết nối mạng đang chậm khiến yêu cầu phản hồi lâu hơn thường lệ. Bạn vui lòng thử gửi lại nhé! ⏳';
-          } else if (isSocket || isClientNet) {
-            lastErrorMessage =
-                'Không thể kết nối đến máy chủ AI. Bạn vui lòng kiểm tra lại kết nối WiFi hoặc dữ liệu di động nhé! 🌐';
-          } else {
-            lastErrorMessage =
-                'Trợ lý Mono đang tạm thời gián đoạn kết nối. Bạn hãy thử lại sau ít giây nhé! ✨';
-          }
-          if (attempt == 0 && isSocket) {
+          final kind = AiLogSanitizer.classifyError(error: e);
+          AiLogSanitizer.logRedacted(
+            operation: 'generate_content',
+            model: currentModel,
+            errorKind: kind,
+          );
+          lastErrorMessage = AiLogSanitizer.userSafeErrorMessage(kind);
+          if (attempt == 0 && e is SocketException) {
             if (retryDelay > Duration.zero) {
               await Future.delayed(retryDelay);
             }
@@ -2864,8 +3327,11 @@ Quy tắc bắt buộc:
         transferData: transferData,
         isSuccess: true,
       );
-    } catch (e) {
-      debugPrint('AI returned natural response (not JSON format): $e');
+    } catch (_) {
+      AiLogSanitizer.logRedacted(
+        operation: 'parse_json_response',
+        errorKind: AiErrorKind.parse,
+      );
       String cleanText = rawText
           .replaceAll('```json', '')
           .replaceAll('```', '')

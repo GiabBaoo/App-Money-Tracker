@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'package:flutter/foundation.dart';
+import '../core/session/session_manager.dart';
 import '../data/repositories/transaction_repository.dart';
 import '../data/repositories/wallet_repository.dart';
 import '../data/repositories/budget_repository.dart';
@@ -41,7 +43,15 @@ class AiFinancialContextService {
   static final AiFinancialContextService _instance =
       AiFinancialContextService._internal();
   factory AiFinancialContextService() => _instance;
-  AiFinancialContextService._internal();
+  AiFinancialContextService._internal() {
+    _sessionSub = SessionManager.instance.changes.listen((_) {
+      invalidateCache();
+    });
+  }
+
+  // Giữ subscription duy nhất của singleton.
+  // ignore: unused_field
+  StreamSubscription<SessionSnapshot?>? _sessionSub;
 
   /// Lấy snapshot tài chính tổng hợp từ SQLite (tốc độ cực nhanh 0-5ms)
   Future<AiFinancialSnapshot> getFinancialSnapshot() async {
@@ -135,22 +145,32 @@ class AiFinancialContextService {
 
   String? _cachedPrompt;
   DateTime? _lastCacheTime;
+  String? _cachedUid;
+  int _cachedEpoch = -1;
 
-  /// Xóa cache để làm mới dữ liệu khi có giao dịch mới phát sinh
+  /// Xóa cache để làm mới dữ liệu khi có giao dịch mới phát sinh hoặc đổi phiên
   void invalidateCache() {
     _cachedPrompt = null;
     _lastCacheTime = null;
+    _cachedUid = null;
+    _cachedEpoch = -1;
   }
 
-  /// Xây dựng đoạn prompt tóm tắt ngữ cảnh tài chính để nhúng vào Prompt của Gemini AI
-  /// Sử dụng In-Memory Cache với TTL 30 giây để giảm độ trễ từ ~200ms xuống < 1ms
+  /// Xây dựng đoạn prompt tóm tắt ngữ cảnh tài chính để nhúng vào Prompt của AI.
+  /// Cache chỉ hợp lệ trong cùng (UID, sessionEpoch) với TTL 30 giây.
   Future<String> buildFinancialContextPrompt({
     bool forceRefresh = false,
   }) async {
     final now = DateTime.now();
+    final currentUid = SessionManager.instance.uidOrNull;
+    final currentEpoch = SessionManager.instance.epoch;
+
     if (!forceRefresh &&
+        currentUid != null &&
         _cachedPrompt != null &&
         _lastCacheTime != null &&
+        _cachedUid == currentUid &&
+        _cachedEpoch == currentEpoch &&
         now.difference(_lastCacheTime!).inSeconds < 30) {
       return _cachedPrompt!;
     }
@@ -209,8 +229,16 @@ class AiFinancialContextService {
       '========================================================================',
     );
 
-    _cachedPrompt = sb.toString();
-    _lastCacheTime = now;
-    return _cachedPrompt!;
+    final built = sb.toString();
+    if (currentUid != null &&
+        SessionManager.instance.isStillValid(currentEpoch, currentUid)) {
+      _cachedPrompt = built;
+      _lastCacheTime = now;
+      _cachedUid = currentUid;
+      _cachedEpoch = currentEpoch;
+    } else {
+      invalidateCache();
+    }
+    return built;
   }
 }

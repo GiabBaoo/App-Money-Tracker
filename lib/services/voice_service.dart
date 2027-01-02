@@ -7,8 +7,11 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:record/record.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
+import 'ai_config_service.dart';
+import 'cloud_ai_consent_service.dart';
 import 'gemini_ai_service.dart';
 import 'connectivity_service.dart';
+import '../core/session/session_manager.dart';
 import '../data/repositories/wallet_repository.dart';
 import 'language_service.dart';
 
@@ -40,6 +43,7 @@ class VoiceService {
   String? _currentRecordingPath;
   StreamSubscription<Amplitude>? _amplitudeSub;
   String? _lastError;
+  CloudAiAccessDenialReason? _lastCloudDenialReason;
 
   Function(String)? _activeResultCallback;
   VoidCallback? _activeDoneCallback;
@@ -47,6 +51,8 @@ class VoiceService {
   Timer? _finalResultTimer;
 
   String? get lastError => _lastError;
+  CloudAiAccessDenialReason? get lastCloudDenialReason =>
+      _lastCloudDenialReason;
   bool get isAvailable => _isInitialized;
   bool get supportsVietnamese => _supportsVietnamese;
   bool get isAudioRecording => _isAudioRecording;
@@ -82,6 +88,16 @@ class VoiceService {
     }
   }
 
+  Future<void> _deleteTempFileQuietly(String? path) async {
+    if (path == null || path.trim().isEmpty) return;
+    try {
+      final file = File(path);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
+  }
+
   Future<void> _internalCancel() async {
     _isListeningSTT = false;
     _finalResultTimer?.cancel();
@@ -92,23 +108,22 @@ class VoiceService {
         await Future.delayed(const Duration(milliseconds: 80));
       } catch (_) {}
     }
-    if (_isAudioRecording) {
+    if (_isAudioRecording || _currentRecordingPath != null) {
+      final previousPath = _currentRecordingPath;
       _isAudioRecording = false;
       await _amplitudeSub?.cancel();
       _amplitudeSub = null;
+      String? stoppedPath;
       try {
-        final path = await _audioRecorderInstance?.stop();
-        final finalPath = path ?? _currentRecordingPath;
-        if (finalPath != null) {
-          final file = File(finalPath);
-          if (await file.exists()) {
-            try {
-              await file.delete();
-            } catch (_) {}
-          }
+        stoppedPath = await _audioRecorderInstance?.stop();
+      } catch (_) {
+      } finally {
+        await _deleteTempFileQuietly(stoppedPath);
+        if (previousPath != stoppedPath) {
+          await _deleteTempFileQuietly(previousPath);
         }
-      } catch (_) {}
-      _currentRecordingPath = null;
+        _currentRecordingPath = null;
+      }
     }
   }
 
@@ -265,14 +280,12 @@ class VoiceService {
     }
 
     // 1. NẾU MÁY HỖ TRỢ TIẾNG VIỆT QUA SPEECH-TO-TEXT HỆ THỐNG:
+    _lastCloudDenialReason = null;
     if (_supportsVietnamese && _speechToText.isAvailable) {
       try {
         _isListeningSTT = true;
         await _speechToText.listen(
           onResult: (SpeechRecognitionResult result) {
-            debugPrint(
-              'VoiceService (STT): "${result.recognizedWords}" (final: ${result.finalResult})',
-            );
             if (result.recognizedWords.isNotEmpty) {
               onResult(result.recognizedWords);
             }
@@ -303,20 +316,69 @@ class VoiceService {
         );
         debugPrint('VoiceService: Started real-time STT with $activeLocaleId');
         return;
-      } catch (e) {
+      } catch (_) {
         debugPrint(
-          'VoiceService: Real-time STT failed: $e, switching to AI Audio Recording fallback',
+          'VoiceService: Real-time STT unavailable, checking cloud audio fallback gate',
         );
         _isListeningSTT = false;
       }
     }
 
     // 2. NẾU MÁY KHÔNG HỖ TRỢ TIẾNG VIỆT HOẶC STT LỖI:
+    // Bắt buộc kiểm tra cổng bảo mật Cloud Voice (UID + Cloud mode + Voice consent + BYOK key + online)
+    // TRƯỚC khi thu âm để gửi lên Gemini.
     try {
+      final uid = SessionManager.instance.uidOrNull;
+      if (uid == null) {
+        _lastCloudDenialReason = CloudAiAccessDenialReason.unauthenticated;
+        _lastError = GeminiAiService.cloudAccessDenialMessage(
+          CloudAiAccessDenialReason.unauthenticated,
+          CloudAiFeature.voice,
+        );
+        _safeDispatchDone();
+        return;
+      }
+
+      final config = AiConfigService();
+      await config.init();
+      if (config.isLocalAi) {
+        _lastCloudDenialReason = CloudAiAccessDenialReason.localModeActive;
+        _lastError = GeminiAiService.cloudAccessDenialMessage(
+          CloudAiAccessDenialReason.localModeActive,
+          CloudAiFeature.voice,
+        );
+        _safeDispatchDone();
+        return;
+      }
+
+      final voiceConsent = await CloudAiConsentService().isGranted(
+        CloudAiFeature.voice,
+      );
+      if (!voiceConsent) {
+        _lastCloudDenialReason = CloudAiAccessDenialReason.consentNotGranted;
+        _lastError = GeminiAiService.cloudAccessDenialMessage(
+          CloudAiAccessDenialReason.consentNotGranted,
+          CloudAiFeature.voice,
+        );
+        _safeDispatchDone();
+        return;
+      }
+
+      if (!config.hasValidKey) {
+        _lastCloudDenialReason = CloudAiAccessDenialReason.missingApiKey;
+        _lastError = GeminiAiService.cloudAccessDenialMessage(
+          CloudAiAccessDenialReason.missingApiKey,
+          CloudAiFeature.voice,
+        );
+        _safeDispatchDone();
+        return;
+      }
+
       final isOnline = ConnectivityService().isOnline;
       if (!isOnline) {
+        _lastCloudDenialReason = CloudAiAccessDenialReason.offline;
         _lastError =
-            'Thiết bị cần kết nối Internet để nhận diện giọng nói tiếng Việt qua AI.';
+            'Thiết bị cần kết nối Internet để nhận diện giọng nói tiếng Việt qua Cloud AI.';
         _safeDispatchDone();
         return;
       }
@@ -400,12 +462,14 @@ class VoiceService {
           });
 
       debugPrint(
-        'VoiceService: Started AI Audio Recording with auto-execute (${pauseFor.inMilliseconds}ms) to $_currentRecordingPath',
+        'VoiceService: Started cloud voice recording (${pauseFor.inMilliseconds}ms)',
       );
-    } catch (e) {
-      debugPrint('VoiceService: Start recording error: $e');
-      _lastError = 'Lỗi khởi động micro thu âm: $e';
+    } catch (_) {
+      debugPrint('VoiceService: Start recording failed');
+      _lastError = 'Không thể khởi động micro thu âm. Vui lòng thử lại.';
       _isAudioRecording = false;
+      await _deleteTempFileQuietly(_currentRecordingPath);
+      _currentRecordingPath = null;
       _safeDispatchDone();
     }
   }
@@ -432,50 +496,77 @@ class VoiceService {
     }
 
     // 2. Dừng Audio Recording nếu đang chạy
-    if (_isAudioRecording) {
+    if (_isAudioRecording || _currentRecordingPath != null) {
+      final trackedPath = _currentRecordingPath;
       _isAudioRecording = false;
       await _amplitudeSub?.cancel();
       _amplitudeSub = null;
 
+      String? stoppedPath;
       try {
-        final path = await _audioRecorderInstance?.stop();
-        final finalPath = path ?? _currentRecordingPath;
+        stoppedPath = await _audioRecorderInstance?.stop();
+        final finalPath = stoppedPath ?? trackedPath;
         if (finalPath != null) {
-          final file = File(finalPath);
-          if (await file.exists()) {
-            final bytes = await file.readAsBytes();
-            try {
-              await file.delete();
-            } catch (_) {}
-
-            if (bytes.length >= 2048) {
-              debugPrint(
-                'VoiceService: Transcribing ${bytes.length} audio bytes via Gemini...',
-              );
-              final transcript = await GeminiAiService().transcribeAudio(
-                bytes,
-                mimeType: 'audio/mp4',
-              );
-              if (transcript != null && transcript.trim().isNotEmpty) {
-                final cleaned = transcript.trim();
-                debugPrint('VoiceService (Gemini AI Result): "$cleaned"');
-                _activeResultCallback?.call(cleaned);
-                return cleaned;
-              }
-            } else {
-              debugPrint(
-                'VoiceService: Audio file too short (${bytes.length} bytes), skipping transcription',
-              );
-            }
-          }
+          return await _processRecordedAudioFile(File(finalPath));
         }
-      } catch (e) {
-        debugPrint('VoiceService: Stop recording / transcribe error: $e');
+      } catch (_) {
+        debugPrint('VoiceService: Stop recording or transcription failed');
       } finally {
+        await _deleteTempFileQuietly(stoppedPath);
+        if (trackedPath != stoppedPath) {
+          await _deleteTempFileQuietly(trackedPath);
+        }
         _currentRecordingPath = null;
       }
     }
     return null;
+  }
+
+  /// Đọc, xử lý phiên âm (có gate Cloud Voice) và LUÔN xóa file ghi âm tạm
+  /// trong khối `finally` kể cả khi bị chặn consent, file quá ngắn hoặc có lỗi.
+  Future<String?> _processRecordedAudioFile(File file) async {
+    try {
+      if (!await file.exists()) return null;
+      final bytes = await file.readAsBytes();
+      await _deleteTempFileQuietly(file.path);
+
+      if (bytes.length < 2048) {
+        debugPrint(
+          'VoiceService: Audio clip too short, skipping transcription',
+        );
+        return null;
+      }
+
+      final result = await GeminiAiService().transcribeAudioWithResult(
+        bytes,
+        mimeType: 'audio/mp4',
+      );
+      if (result.denialReason != null) {
+        _lastCloudDenialReason = result.denialReason;
+        _lastError = GeminiAiService.cloudAccessDenialMessage(
+          result.denialReason!,
+          CloudAiFeature.voice,
+        );
+        return null;
+      }
+      final transcript = result.text;
+      if (transcript != null && transcript.trim().isNotEmpty) {
+        final cleaned = transcript.trim();
+        _activeResultCallback?.call(cleaned);
+        return cleaned;
+      }
+      return null;
+    } catch (_) {
+      debugPrint('VoiceService: Audio processing failed');
+      return null;
+    } finally {
+      await _deleteTempFileQuietly(file.path);
+    }
+  }
+
+  @visibleForTesting
+  Future<String?> processRecordedAudioFileForTesting(File file) {
+    return _processRecordedAudioFile(file);
   }
 
   /// Trích xuất lý do/nội dung tinh gọn (chỉ giữ chi/thu vì cái gì)
