@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'ai_config_service.dart';
@@ -8,7 +7,7 @@ import 'ai_action_handler.dart';
 import 'ai_financial_context_service.dart';
 import 'ai_log_sanitizer.dart';
 import 'cloud_ai_consent_service.dart';
-import 'connectivity_service.dart';
+import 'gemini_transport.dart';
 import '../core/session/session_manager.dart';
 import 'bank_sms_parser_service.dart';
 import 'group_bill_split_service.dart';
@@ -280,32 +279,29 @@ class GeminiAiService {
   }
 
   final AiConfigService _configService = AiConfigService();
-  final CloudAiConsentService _consentService = CloudAiConsentService();
+  final GeminiTransport _transport = GeminiTransport();
   // Giữ subscription duy nhất của singleton.
   // ignore: unused_field
   StreamSubscription<SessionSnapshot?>? _sessionSub;
-  http.Client? _customClient;
-  http.Client get _client => _customClient ??= http.Client();
-  bool Function()? _isOnlineProviderForTesting;
   Future<String> Function()? _financialContextProviderForTesting;
   Future<AiPromptContext> Function(DateTime now)?
   _promptContextProviderForTesting;
   DateTime Function()? _nowProviderForTesting;
   FinancialReportLoader? _reportLoaderForTesting;
 
-  bool get _isOnline =>
-      _isOnlineProviderForTesting?.call() ?? ConnectivityService().isOnline;
-
   DateTime get _now => _nowProviderForTesting?.call() ?? DateTime.now();
 
   @visibleForTesting
+  GeminiTransport get transportForTesting => _transport;
+
+  @visibleForTesting
   void setHttpClientForTesting(http.Client? client) {
-    _customClient = client;
+    _transport.setHttpClient(client);
   }
 
   @visibleForTesting
   void setOnlineProviderForTesting(bool Function()? provider) {
-    _isOnlineProviderForTesting = provider;
+    _transport.setOnlineProvider(provider);
   }
 
   @visibleForTesting
@@ -328,24 +324,16 @@ class GeminiAiService {
 
   /// Tạo URI chuẩn cho Gemini `generateContent` — TUYỆT ĐỐI không chứa API key ở query string.
   @visibleForTesting
-  static Uri buildGeminiGenerateContentUri(String model) {
-    return Uri.https(
-      'generativelanguage.googleapis.com',
-      '/v1beta/models/${model.trim()}:generateContent',
-    );
-  }
+  static Uri buildGeminiGenerateContentUri(String model) =>
+      GeminiTransport.buildGenerateContentUri(model);
 
   /// Header chuẩn theo tài liệu chính thức Gemini REST API (`x-goog-api-key`).
   @visibleForTesting
-  static Map<String, String> buildGeminiHeaders(String apiKey) {
-    return <String, String>{
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey.trim(),
-    };
-  }
+  static Map<String, String> buildGeminiHeaders(String apiKey) =>
+      GeminiTransport.buildHeaders(apiKey);
 
-  static const String _primaryModel = 'gemini-3.6-flash';
-  static const String _fallbackModel = 'gemini-flash-lite-latest';
+  static const String _primaryModel = GeminiTransport.primaryModel;
+  static const String _fallbackModel = GeminiTransport.fallbackModel;
   static String get primaryModel => _primaryModel;
   static String get fallbackModel => _fallbackModel;
 
@@ -625,53 +613,21 @@ class GeminiAiService {
     _clearSessionScopedState();
   }
 
-  /// Kiểm tra cổng bảo mật Cloud AI (fail-closed):
-  /// UID hợp lệ -> không ở Local mode -> consent tính năng ON -> mạng -> BYOK key.
+  /// Kiểm tra cổng bảo mật Cloud AI (fail-closed) thông qua [GeminiTransport].
   Future<CloudAiAccessDenialReason?> _checkCloudAccess({
     required CloudAiFeature feature,
     bool requireOnline = true,
     String? apiKeyOverride,
     String? expectedUid,
     int? expectedEpoch,
-  }) async {
-    final currentUid = SessionManager.instance.uidOrNull;
-    if (currentUid == null) {
-      return CloudAiAccessDenialReason.unauthenticated;
-    }
-    if (expectedUid != null &&
-        expectedEpoch != null &&
-        !SessionManager.instance.isStillValid(expectedEpoch, expectedUid)) {
-      return CloudAiAccessDenialReason.unauthenticated;
-    }
-
-    await _configService.init();
-    if (_configService.isLocalAi) {
-      return CloudAiAccessDenialReason.localModeActive;
-    }
-
-    final granted = await _consentService.isGranted(feature);
-    if (!granted) {
-      return CloudAiAccessDenialReason.consentNotGranted;
-    }
-
-    if (expectedUid != null &&
-        expectedEpoch != null &&
-        !SessionManager.instance.isStillValid(expectedEpoch, expectedUid)) {
-      return CloudAiAccessDenialReason.unauthenticated;
-    }
-
-    if (requireOnline && !_isOnline) {
-      return CloudAiAccessDenialReason.offline;
-    }
-
-    final key = (apiKeyOverride != null && apiKeyOverride.trim().isNotEmpty)
-        ? apiKeyOverride.trim()
-        : _configService.apiKey;
-    if (key.isEmpty) {
-      return CloudAiAccessDenialReason.missingApiKey;
-    }
-
-    return null;
+  }) {
+    return _transport.checkCloudAccess(
+      feature: feature,
+      requireOnline: requireOnline,
+      apiKeyOverride: apiKeyOverride,
+      expectedUid: expectedUid,
+      expectedEpoch: expectedEpoch,
+    );
   }
 
   static String cloudAccessDenialMessage(
@@ -702,54 +658,8 @@ class GeminiAiService {
   }
 
   /// Kiểm tra kết nối tới Gemini API bằng HTTP header `x-goog-api-key` (không đặt key trên URL).
-  Future<bool> testConnection({String? customApiKey}) async {
-    final key = (customApiKey != null && customApiKey.trim().isNotEmpty)
-        ? customApiKey.trim()
-        : _configService.apiKey;
-    if (key.isEmpty) return false;
-
-    final modelsToTry = [_primaryModel, _fallbackModel, 'gemini-3.8-flash'];
-
-    for (final model in modelsToTry) {
-      try {
-        final url = buildGeminiGenerateContentUri(model);
-        final response = await _client
-            .post(
-              url,
-              headers: buildGeminiHeaders(key),
-              body: jsonEncode({
-                'contents': [
-                  {
-                    'parts': [
-                      {'text': 'Ping'},
-                    ],
-                  },
-                ],
-              }),
-            )
-            .timeout(const Duration(seconds: 8));
-
-        if (response.statusCode == 200) {
-          return true;
-        }
-
-        AiLogSanitizer.logRedacted(
-          operation: 'test_connection',
-          model: model,
-          statusCode: response.statusCode,
-          errorKind: AiLogSanitizer.classifyError(
-            statusCode: response.statusCode,
-          ),
-        );
-      } catch (e) {
-        AiLogSanitizer.logRedacted(
-          operation: 'test_connection',
-          model: model,
-          errorKind: AiLogSanitizer.classifyError(error: e),
-        );
-      }
-    }
-    return false;
+  Future<bool> testConnection({String? customApiKey}) {
+    return _transport.testConnection(customApiKey: customApiKey);
   }
 
   /// Phân tích câu nói / văn bản tự nhiên thành tác vụ thông minh của Trợ lý Mono
@@ -1078,25 +988,27 @@ class GeminiAiService {
         return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
       }
 
-      // Nếu consent bị thu hồi hoặc đã tắt Cloud trong lúc request đang chạy:
+      // Nếu consent bị thu hồi, đổi chế độ Local, mất key hoặc đổi phiên trong lúc request đang chạy:
       // hủy bỏ hoàn toàn phản hồi, KHÔNG hiển thị, KHÔNG lưu history và KHÔNG fallback.
-      if (result.cloudDenialReason != null) {
+      if (result.cloudDenialReason != null &&
+          result.cloudDenialReason != CloudAiAccessDenialReason.offline) {
         return result;
       }
 
       if (result.isSuccess) {
-        // Kiểm tra lần cuối trước khi trả kết quả và ghi history Cloud.
-        final stillAllowed =
-            !_configService.isLocalAi &&
-            await _consentService.isGranted(CloudAiFeature.chat);
-        if (!stillAllowed) {
-          final reason = _configService.isLocalAi
-              ? CloudAiAccessDenialReason.localModeActive
-              : CloudAiAccessDenialReason.consentNotGranted;
+        // Kiểm tra lần cuối trước khi trả kết quả và ghi history Cloud
+        // (không bỏ response chỉ vì mất mạng sau khi đã nhận phản hồi).
+        final postDenial = await _checkCloudAccess(
+          feature: CloudAiFeature.chat,
+          requireOnline: false,
+          expectedUid: startUid,
+          expectedEpoch: startEpoch,
+        );
+        if (postDenial != null) {
           return AiParsedResult.cloudAccessDenied(
-            reason: reason,
+            reason: postDenial,
             feature: CloudAiFeature.chat,
-            message: cloudAccessDenialMessage(reason, CloudAiFeature.chat),
+            message: cloudAccessDenialMessage(postDenial, CloudAiFeature.chat),
           );
         }
 
@@ -2859,8 +2771,6 @@ BẮT BUỘC CHỈ TRẢ VỀ DUY NHẤT 1 KHỐI JSON:
       return cloudAccessDenialMessage(denial, CloudAiFeature.chat);
     }
 
-    final apiKey = _configService.apiKey;
-
     final prompt =
         '''
 Bạn là Trợ lý tài chính thông minh của ứng dụng Mono.
@@ -2883,97 +2793,49 @@ Trả lời ngắn gọn, có gạch đầu dòng rõ ràng:
       'generationConfig': {'temperature': 0.7},
     };
 
-    try {
-      final model = _configService.modelName.isNotEmpty
-          ? _configService.modelName
-          : _primaryModel;
-      final url = buildGeminiGenerateContentUri(model);
-      final response = await _client
-          .post(
-            url,
-            headers: buildGeminiHeaders(apiKey),
-            body: jsonEncode(buildPayloadForModel(bodyPayload, model: model)),
-          )
-          .timeout(const Duration(seconds: 25));
+    final model = _configService.modelName.isNotEmpty
+        ? _configService.modelName
+        : _primaryModel;
+    final candidateModels = <String>[
+      model,
+      if (model != _fallbackModel) _fallbackModel,
+    ];
 
-      if (response.statusCode == 200) {
-        final postDenial = await _checkCloudAccess(
-          feature: CloudAiFeature.chat,
-          requireOnline: false,
-          expectedUid: startUid,
-          expectedEpoch: startEpoch,
-        );
-        if (postDenial != null) {
-          return cloudAccessDenialMessage(postDenial, CloudAiFeature.chat);
-        }
-        final data = jsonDecode(utf8.decode(response.bodyBytes));
-        final candidates = data['candidates'] as List?;
-        if (candidates != null && candidates.isNotEmpty) {
-          final parts = candidates[0]['content']?['parts'] as List?;
-          if (parts != null && parts.isNotEmpty) {
-            return parts[0]['text'] as String? ??
-                'Không có phản hồi từ Trợ lý Mono.';
-          }
-        }
-      } else if (response.statusCode == 404 && model != _fallbackModel) {
-        // Kiểm tra lại consent/phiên trước khi failover sang model dự phòng.
-        final recheckDenial = await _checkCloudAccess(
-          feature: CloudAiFeature.chat,
-          expectedUid: startUid,
-          expectedEpoch: startEpoch,
-        );
-        if (recheckDenial != null) {
-          return cloudAccessDenialMessage(recheckDenial, CloudAiFeature.chat);
-        }
-        final fbUrl = buildGeminiGenerateContentUri(_fallbackModel);
-        final fbResponse = await _client
-            .post(
-              fbUrl,
-              headers: buildGeminiHeaders(_configService.apiKey),
-              body: jsonEncode(
-                buildPayloadForModel(bodyPayload, model: _fallbackModel),
-              ),
-            )
-            .timeout(const Duration(seconds: 25));
-        if (fbResponse.statusCode == 200) {
-          final postFbDenial = await _checkCloudAccess(
-            feature: CloudAiFeature.chat,
-            requireOnline: false,
-            expectedUid: startUid,
-            expectedEpoch: startEpoch,
-          );
-          if (postFbDenial != null) {
-            return cloudAccessDenialMessage(postFbDenial, CloudAiFeature.chat);
-          }
-          final data = jsonDecode(utf8.decode(fbResponse.bodyBytes));
-          final candidates = data['candidates'] as List?;
-          if (candidates != null && candidates.isNotEmpty) {
-            final parts = candidates[0]['content']?['parts'] as List?;
-            if (parts != null && parts.isNotEmpty) {
-              return parts[0]['text'] as String? ??
-                  'Không có phản hồi từ Trợ lý Mono.';
-            }
-          }
-        }
-      }
-      final kind = AiLogSanitizer.classifyError(
-        statusCode: response.statusCode,
+    final response = await _transport.generateContent(
+      bodyPayload: bodyPayload,
+      feature: CloudAiFeature.chat,
+      operation: 'ask_financial_advice',
+      candidateModels: candidateModels,
+      payloadAdapter: buildPayloadForModel,
+      timeout: const Duration(seconds: 25),
+      maxAttemptsPerModel: 1,
+      retryOnSocketException: false,
+      shouldFailoverOnStatus: (statusCode) => statusCode == 404,
+      failoverOnException: false,
+      failoverOnEmptyResponse: false,
+      expectedUid: startUid,
+      expectedEpoch: startEpoch,
+    );
+
+    if (response.isDenied) {
+      return cloudAccessDenialMessage(
+        response.denialReason!,
+        CloudAiFeature.chat,
       );
-      AiLogSanitizer.logRedacted(
-        operation: 'ask_financial_advice',
-        model: model,
-        statusCode: response.statusCode,
-        errorKind: kind,
-      );
-      return AiLogSanitizer.userSafeErrorMessage(kind);
-    } catch (e) {
-      final kind = AiLogSanitizer.classifyError(error: e);
-      AiLogSanitizer.logRedacted(
-        operation: 'ask_financial_advice',
-        errorKind: kind,
-      );
-      return AiLogSanitizer.userSafeErrorMessage(kind);
     }
+
+    if (response.isSuccess) {
+      final text = response.text;
+      if (text != null && text.isNotEmpty) {
+        return text;
+      }
+      return 'Không có phản hồi từ Trợ lý Mono.';
+    }
+
+    return response.userSafeErrorMessage ??
+        AiLogSanitizer.userSafeErrorMessage(
+          response.errorKind ?? AiErrorKind.unknown,
+        );
   }
 
   /// Phiên âm giọng nói từ file âm thanh qua Gemini Multimodal Audio kèm trạng thái bị chặn có kiểu.
@@ -2995,7 +2857,6 @@ Trả lời ngắn gọn, có gạch đầu dòng rõ ràng:
       return CloudTranscriptionResult(denialReason: denial);
     }
 
-    final apiKey = _configService.apiKey;
     final base64Audio = base64Encode(audioBytes);
 
     const promptText = '''
@@ -3027,119 +2888,45 @@ Quy tắc bắt buộc:
       'generationConfig': {'temperature': 0.1},
     };
 
-    try {
-      final model = _configService.modelName.isNotEmpty
-          ? _configService.modelName
-          : _primaryModel;
-      final url = buildGeminiGenerateContentUri(model);
-      final response = await _client
-          .post(
-            url,
-            headers: buildGeminiHeaders(apiKey),
-            body: jsonEncode(buildPayloadForModel(bodyPayload, model: model)),
-          )
-          .timeout(const Duration(seconds: 15));
+    final model = _configService.modelName.isNotEmpty
+        ? _configService.modelName
+        : _primaryModel;
+    final candidateModels = <String>[
+      model,
+      if (model != _fallbackModel) _fallbackModel,
+    ];
 
-      if (!_isSameSession(startUid, startEpoch)) {
-        return const CloudTranscriptionResult(
-          denialReason: CloudAiAccessDenialReason.unauthenticated,
-        );
-      }
+    final response = await _transport.generateContent(
+      bodyPayload: bodyPayload,
+      feature: CloudAiFeature.voice,
+      operation: 'transcribe_audio',
+      candidateModels: candidateModels,
+      payloadAdapter: buildPayloadForModel,
+      timeout: const Duration(seconds: 15),
+      maxAttemptsPerModel: 1,
+      retryOnSocketException: false,
+      shouldFailoverOnStatus: (statusCode) => statusCode == 404,
+      failoverOnException: false,
+      failoverOnEmptyResponse: false,
+      expectedUid: startUid,
+      expectedEpoch: startEpoch,
+    );
 
-      if (response.statusCode == 200) {
-        final postDenial = await _checkCloudAccess(
-          feature: CloudAiFeature.voice,
-          requireOnline: false,
-          expectedUid: startUid,
-          expectedEpoch: startEpoch,
-        );
-        if (postDenial != null) {
-          return CloudTranscriptionResult(denialReason: postDenial);
-        }
-        final data = jsonDecode(utf8.decode(response.bodyBytes));
-        final candidates = data['candidates'] as List?;
-        if (candidates != null && candidates.isNotEmpty) {
-          final parts = candidates[0]['content']?['parts'] as List?;
-          if (parts != null && parts.isNotEmpty) {
-            String text = (parts[0]['text'] as String? ?? '').trim();
-            if (text == '[SILENCE]' || text.isEmpty) {
-              return const CloudTranscriptionResult();
-            }
-            if (text.startsWith('"') && text.endsWith('"') && text.length > 2) {
-              text = text.substring(1, text.length - 1).trim();
-            }
-            return CloudTranscriptionResult(text: text);
-          }
-        }
-      } else if (response.statusCode == 404) {
-        // Kiểm tra lại consent & phiên trước khi failover sang model dự phòng.
-        final recheckDenial = await _checkCloudAccess(
-          feature: CloudAiFeature.voice,
-          expectedUid: startUid,
-          expectedEpoch: startEpoch,
-        );
-        if (recheckDenial != null) {
-          return CloudTranscriptionResult(denialReason: recheckDenial);
-        }
-        final fallbackUrl = buildGeminiGenerateContentUri(_fallbackModel);
-        final fbResponse = await _client
-            .post(
-              fallbackUrl,
-              headers: buildGeminiHeaders(_configService.apiKey),
-              body: jsonEncode(
-                buildPayloadForModel(bodyPayload, model: _fallbackModel),
-              ),
-            )
-            .timeout(const Duration(seconds: 15));
-        if (!_isSameSession(startUid, startEpoch)) {
-          return const CloudTranscriptionResult(
-            denialReason: CloudAiAccessDenialReason.unauthenticated,
-          );
-        }
-        if (fbResponse.statusCode == 200) {
-          final postFbDenial = await _checkCloudAccess(
-            feature: CloudAiFeature.voice,
-            requireOnline: false,
-            expectedUid: startUid,
-            expectedEpoch: startEpoch,
-          );
-          if (postFbDenial != null) {
-            return CloudTranscriptionResult(denialReason: postFbDenial);
-          }
-          final data = jsonDecode(utf8.decode(fbResponse.bodyBytes));
-          final candidates = data['candidates'] as List?;
-          if (candidates != null && candidates.isNotEmpty) {
-            final parts = candidates[0]['content']?['parts'] as List?;
-            if (parts != null && parts.isNotEmpty) {
-              String text = (parts[0]['text'] as String? ?? '').trim();
-              if (text == '[SILENCE]' || text.isEmpty) {
-                return const CloudTranscriptionResult();
-              }
-              if (text.startsWith('"') &&
-                  text.endsWith('"') &&
-                  text.length > 2) {
-                text = text.substring(1, text.length - 1).trim();
-              }
-              return CloudTranscriptionResult(text: text);
-            }
-          }
-        }
-      } else {
-        AiLogSanitizer.logRedacted(
-          operation: 'transcribe_audio',
-          model: model,
-          statusCode: response.statusCode,
-          errorKind: AiLogSanitizer.classifyError(
-            statusCode: response.statusCode,
-          ),
-        );
-      }
-    } catch (e) {
-      AiLogSanitizer.logRedacted(
-        operation: 'transcribe_audio',
-        errorKind: AiLogSanitizer.classifyError(error: e),
-      );
+    if (response.isDenied) {
+      return CloudTranscriptionResult(denialReason: response.denialReason);
     }
+
+    if (response.isSuccess) {
+      String text = (response.text ?? '').trim();
+      if (text == '[SILENCE]' || text.isEmpty) {
+        return const CloudTranscriptionResult();
+      }
+      if (text.startsWith('"') && text.endsWith('"') && text.length > 2) {
+        text = text.substring(1, text.length - 1).trim();
+      }
+      return CloudTranscriptionResult(text: text);
+    }
+
     return const CloudTranscriptionResult();
   }
 
@@ -3165,170 +2952,98 @@ Quy tắc bắt buộc:
     CloudAiFeature? requiredFeature,
     String? expectedUid,
     int? expectedEpoch,
-  }) {
-    return _sendRequest(
-      bodyPayload,
+  }) async {
+    if (requiredFeature != null) {
+      return _sendRequest(
+        bodyPayload,
+        timeout: timeout,
+        apiKeyOverride: apiKeyOverride,
+        initialModelOverride: initialModelOverride,
+        retryDelay: retryDelay,
+        requiredFeature: requiredFeature,
+        expectedUid: expectedUid,
+        expectedEpoch: expectedEpoch,
+      );
+    }
+
+    final configuredModel = initialModelOverride ?? _configService.modelName;
+    final candidateModels = GeminiTransport.buildDefaultCandidateModels(
+      initialModel: configuredModel,
+    );
+    // ignore: invalid_use_of_visible_for_testing_member
+    final response = await _transport.generateContentForTesting(
+      bodyPayload: bodyPayload,
+      operation: 'generate_content',
+      candidateModels: candidateModels,
+      payloadAdapter: buildPayloadForModel,
       timeout: timeout,
-      apiKeyOverride: apiKeyOverride,
-      initialModelOverride: initialModelOverride,
       retryDelay: retryDelay,
-      requiredFeature: requiredFeature,
+      apiKeyOverride: apiKeyOverride,
       expectedUid: expectedUid,
       expectedEpoch: expectedEpoch,
     );
+    return _mapTransportResponseToParsedResult(response);
   }
 
-  /// Thực thi request và parse kết quả JSON với cơ chế chuyển model dự phòng thông minh (Multi-Model Failover).
-  /// - Dùng header `x-goog-api-key` (không đưa key lên URL).
-  /// - Nếu [requiredFeature] được truyền (mọi caller production), tái xác minh phiên + consent
-  ///   + chế độ Cloud TRƯỚC mỗi lần gọi và mỗi lần retry/failover.
+  /// Thực thi request qua [GeminiTransport] và parse kết quả JSON.
   Future<AiParsedResult> _sendRequest(
     Map<String, dynamic> bodyPayload, {
     Duration timeout = const Duration(seconds: 12),
     String? apiKeyOverride,
     String? initialModelOverride,
     Duration retryDelay = const Duration(milliseconds: 600),
-    CloudAiFeature? requiredFeature,
+    required CloudAiFeature requiredFeature,
     String? expectedUid,
     int? expectedEpoch,
   }) async {
-    final initialKey = (apiKeyOverride ?? _configService.apiKey).trim();
-    if (initialKey.isEmpty) {
-      return AiParsedResult.error('Chưa cấu hình Google Gemini API Key.');
+    final configuredModel = initialModelOverride ?? _configService.modelName;
+    final candidateModels = GeminiTransport.buildDefaultCandidateModels(
+      initialModel: configuredModel,
+    );
+
+    final response = await _transport.generateContent(
+      bodyPayload: bodyPayload,
+      feature: requiredFeature,
+      operation: 'generate_content',
+      candidateModels: candidateModels,
+      payloadAdapter: buildPayloadForModel,
+      timeout: timeout,
+      retryDelay: retryDelay,
+      apiKeyOverride: apiKeyOverride,
+      expectedUid: expectedUid,
+      expectedEpoch: expectedEpoch,
+    );
+
+    return _mapTransportResponseToParsedResult(
+      response,
+      requiredFeature: requiredFeature,
+    );
+  }
+
+  AiParsedResult _mapTransportResponseToParsedResult(
+    GeminiTransportResponse response, {
+    CloudAiFeature? requiredFeature,
+  }) {
+    if (response.isDenied) {
+      if (requiredFeature != null) {
+        return AiParsedResult.cloudAccessDenied(
+          reason: response.denialReason!,
+          feature: requiredFeature,
+          message: cloudAccessDenialMessage(
+            response.denialReason!,
+            requiredFeature,
+          ),
+        );
+      }
+      return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
     }
 
-    final configuredModel = initialModelOverride ?? _configService.modelName;
-    final initialModel = configuredModel.isNotEmpty
-        ? configuredModel
-        : _primaryModel;
-    final candidateModels = <String>[
-      initialModel,
-      if (initialModel != _fallbackModel) _fallbackModel,
-      if (initialModel != 'gemini-3.8-flash' &&
-          _fallbackModel != 'gemini-3.8-flash')
-        'gemini-3.8-flash',
-    ];
-
-    String? lastErrorMessage;
-
-    for (final currentModel in candidateModels) {
-      final modelPayload = buildPayloadForModel(
-        bodyPayload,
-        model: currentModel,
-      );
-      for (int attempt = 0; attempt < 2; attempt++) {
-        // Kiểm tra lại consent, phiên và chế độ Cloud ngay trước MỖI attempt/failover.
-        if (requiredFeature != null) {
-          final denial = await _checkCloudAccess(
-            feature: requiredFeature,
-            requireOnline: false,
-            apiKeyOverride: apiKeyOverride,
-            expectedUid: expectedUid,
-            expectedEpoch: expectedEpoch,
-          );
-          if (denial != null) {
-            return AiParsedResult.cloudAccessDenied(
-              reason: denial,
-              feature: requiredFeature,
-              message: cloudAccessDenialMessage(denial, requiredFeature),
-            );
-          }
-        }
-
-        final activeKey = (apiKeyOverride ?? _configService.apiKey).trim();
-        if (activeKey.isEmpty) {
-          return AiParsedResult.error('Chưa cấu hình Google Gemini API Key.');
-        }
-
-        try {
-          final url = buildGeminiGenerateContentUri(currentModel);
-          final response = await _client
-              .post(
-                url,
-                headers: buildGeminiHeaders(activeKey),
-                body: jsonEncode(modelPayload),
-              )
-              .timeout(timeout);
-
-          if (expectedUid != null &&
-              expectedEpoch != null &&
-              !_isSameSession(expectedUid, expectedEpoch)) {
-            return AiParsedResult.error('Phiên đăng nhập đã thay đổi.');
-          }
-
-          // Kiểm tra lại consent & chế độ Cloud ngay SAU khi nhận phản hồi:
-          // nếu consent bị thu hồi trong lúc request đang bay, hủy bỏ phản hồi hoàn toàn.
-          if (requiredFeature != null) {
-            final postDenial = await _checkCloudAccess(
-              feature: requiredFeature,
-              requireOnline: false,
-              apiKeyOverride: apiKeyOverride,
-              expectedUid: expectedUid,
-              expectedEpoch: expectedEpoch,
-            );
-            if (postDenial != null) {
-              return AiParsedResult.cloudAccessDenied(
-                reason: postDenial,
-                feature: requiredFeature,
-                message: cloudAccessDenialMessage(postDenial, requiredFeature),
-              );
-            }
-          }
-
-          if (response.statusCode == 200) {
-            final data = jsonDecode(utf8.decode(response.bodyBytes));
-            final candidates = data['candidates'] as List?;
-            if (candidates == null || candidates.isEmpty) {
-              lastErrorMessage = 'Không nhận được câu trả lời từ Trợ lý Mono.';
-              break;
-            }
-
-            final parts = candidates[0]['content']?['parts'] as List?;
-            if (parts == null || parts.isEmpty) {
-              lastErrorMessage = 'Nội dung phản hồi trống.';
-              break;
-            }
-
-            final text = parts[0]['text'] as String? ?? '';
-            return _parseJsonFromAiText(text);
-          }
-
-          final kind = AiLogSanitizer.classifyError(
-            statusCode: response.statusCode,
-          );
-          AiLogSanitizer.logRedacted(
-            operation: 'generate_content',
-            model: currentModel,
-            statusCode: response.statusCode,
-            errorKind: kind,
-          );
-          lastErrorMessage = AiLogSanitizer.userSafeErrorMessage(kind);
-          // Nếu lỗi xác thực (401/403), dừng ngay thay vì thử thêm model khác.
-          if (kind == AiErrorKind.auth) {
-            return AiParsedResult.error(lastErrorMessage);
-          }
-          break;
-        } catch (e) {
-          final kind = AiLogSanitizer.classifyError(error: e);
-          AiLogSanitizer.logRedacted(
-            operation: 'generate_content',
-            model: currentModel,
-            errorKind: kind,
-          );
-          lastErrorMessage = AiLogSanitizer.userSafeErrorMessage(kind);
-          if (attempt == 0 && e is SocketException) {
-            if (retryDelay > Duration.zero) {
-              await Future.delayed(retryDelay);
-            }
-            continue;
-          }
-          break;
-        }
-      }
+    if (response.isSuccess) {
+      return _parseJsonFromAiText(response.text ?? '');
     }
 
     return AiParsedResult.error(
-      lastErrorMessage ??
+      response.userSafeErrorMessage ??
           'Trợ lý Mono hiện chưa thể xử lý yêu cầu lúc này. Bạn vui lòng thử lại nhé!',
     );
   }
