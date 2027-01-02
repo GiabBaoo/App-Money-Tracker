@@ -118,6 +118,8 @@ class CategoryUtils {
         return Icons.call_received_rounded;
       case 'Chuyển ví':
         return Icons.sync_alt_rounded;
+      case 'Phí chuyển khoản':
+        return Icons.currency_exchange_rounded;
       default:
         return null;
     }
@@ -218,6 +220,8 @@ class CategoryUtils {
         return const Color(0xFF0D9488); // Teal
       case 'Chuyển ví':
         return const Color(0xFF0284C7); // Sky Blue
+      case 'Phí chuyển khoản':
+        return const Color(0xFF475569); // Slate Dark
       default:
         return null;
     }

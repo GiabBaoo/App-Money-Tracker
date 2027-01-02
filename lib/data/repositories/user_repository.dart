@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:sqflite/sqflite.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../local/database_helper.dart';
@@ -135,6 +136,7 @@ class UserRepository with OwnedTableOps {
     }
 
     // Tự động kéo từ Firestore nếu SQLite chưa có bản ghi (ví dụ: máy mới, sau khi đăng nhập)
+    if (Firebase.apps.isEmpty) return null;
     try {
       final doc = await FirebaseFirestore.instance
           .collection('users')

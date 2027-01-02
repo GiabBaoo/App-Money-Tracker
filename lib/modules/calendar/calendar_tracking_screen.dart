@@ -5,6 +5,7 @@ import '../../models/transaction_model.dart';
 import '../../data/repositories/transaction_repository.dart';
 import '../../data/repositories/wallet_repository.dart';
 import '../../services/auth_service.dart';
+import '../../services/financial_calculation_service.dart';
 import '../../services/language_service.dart';
 import '../../utils/currency_format_utils.dart';
 import '../../utils/page_transitions.dart';
@@ -117,28 +118,23 @@ class _CalendarTrackingScreenState extends State<CalendarTrackingScreen> {
     final monthTx = allTx
         .where(
           (tx) =>
+              !tx.isDeleted &&
               tx.date.year == _focusedMonth.year &&
               tx.date.month == _focusedMonth.month,
         )
         .toList();
 
-    double income = 0;
-    double expense = 0;
+    final monthMetrics = FinancialCalculationService.calculatePeriodMetrics(
+      monthTx,
+    );
     final Map<int, List<TransactionModel>> map = {};
 
     for (final tx in monthTx) {
-      if (!tx.isTransfer) {
-        if (tx.type == 'income') {
-          income += tx.amount;
-        } else {
-          expense += tx.amount;
-        }
-      }
       map.putIfAbsent(tx.date.day, () => []).add(tx);
     }
 
-    _cachedMonthIncome = income;
-    _cachedMonthExpense = expense;
+    _cachedMonthIncome = monthMetrics.totalIncome;
+    _cachedMonthExpense = monthMetrics.totalExpense;
     _cachedDayTxMap = map;
   }
 
@@ -290,16 +286,12 @@ class _CalendarTrackingScreenState extends State<CalendarTrackingScreen> {
                             CurrencyUtils.compareTransactionsChronological,
                           );
 
-                    double dayIncome = 0;
-                    double dayExpense = 0;
-                    for (var tx in dayTx) {
-                      if (tx.isTransfer) continue;
-                      if (tx.type == 'income') {
-                        dayIncome += tx.amount;
-                      } else {
-                        dayExpense += tx.amount;
-                      }
-                    }
+                    final dayMetrics =
+                        FinancialCalculationService.calculatePeriodMetrics(
+                          dayTx,
+                        );
+                    final dayIncome = dayMetrics.totalIncome;
+                    final dayExpense = dayMetrics.totalExpense;
 
                     return Column(
                       children: [
@@ -599,13 +591,13 @@ class _CalendarTrackingScreenState extends State<CalendarTrackingScreen> {
               final isToday = isCurrentMonth && now.day == dayNum;
 
               final txList = dayTxMap[dayNum] ?? const [];
-              final hasIncome = txList.any(
-                (t) => t.type == 'income' && !t.isTransfer,
+              final cellMetrics =
+                  FinancialCalculationService.calculatePeriodMetrics(txList);
+              final hasIncome = cellMetrics.totalIncome > 0;
+              final hasExpense = cellMetrics.totalExpense > 0;
+              final hasTransfer = txList.any(
+                (t) => !t.isDeleted && t.isTransfer,
               );
-              final hasExpense = txList.any(
-                (t) => t.type == 'expense' && !t.isTransfer,
-              );
-              final hasTransfer = txList.any((t) => t.isTransfer);
 
               return InkWell(
                 onTap: () {

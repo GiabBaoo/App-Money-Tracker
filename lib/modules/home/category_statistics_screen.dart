@@ -8,6 +8,7 @@ import '../../data/repositories/transaction_repository.dart';
 import '../../services/financial_calculation_service.dart';
 import '../../utils/currency_format_utils.dart';
 import '../../utils/category_utils.dart';
+import '../../utils/finance_precision.dart';
 import '../../widgets/animated_scale_button.dart';
 import '../../services/category_style_service.dart';
 import '../../services/language_service.dart';
@@ -188,18 +189,51 @@ class _CategoryStatisticsScreenState extends State<CategoryStatisticsScreen> {
                     }
 
                     final now = DateTime.now();
-                    // Loại trừ các giao dịch chuyển tiền nội bộ & nạp rút mục tiêu (isAssetReallocation)
-                    final filteredData = snapshot.data!
+                    final monthTx = snapshot.data!
                         .where(
                           (tx) =>
-                              tx.type == _currentType &&
+                              !tx.isDeleted &&
                               tx.date.month == now.month &&
-                              tx.date.year == now.year &&
-                              !FinancialCalculationService.isAssetReallocation(tx),
+                              tx.date.year == now.year,
                         )
                         .toList();
+                    final periodMetrics =
+                        FinancialCalculationService.calculatePeriodMetrics(
+                          monthTx,
+                        );
+                    // Loại trừ các giao dịch chuyển tiền nội bộ & nạp rút mục tiêu (isAssetReallocation)
+                    final filteredData =
+                        FinancialCalculationService.operationalOnly(monthTx)
+                            .where((tx) => tx.type == _currentType)
+                            .toList();
+                    final transferFeeTotal = _currentType == 'expense'
+                        ? periodMetrics.transferFeeTotal
+                        : 0.0;
 
-                    if (filteredData.isEmpty) {
+                    final Map<String, double> categorySums = {};
+                    final Map<String, int> storedIconCodes = {};
+                    for (var tx in filteredData) {
+                      categorySums[tx.category] = FinancePrecision.add(
+                        categorySums[tx.category] ?? 0.0,
+                        tx.amount,
+                      );
+                      storedIconCodes.putIfAbsent(
+                        tx.category,
+                        () => tx.categoryIconCode,
+                      );
+                    }
+                    if (_currentType == 'expense' && transferFeeTotal > 0) {
+                      const feeCategory = 'Phí chuyển khoản';
+                      categorySums[feeCategory] = FinancePrecision.add(
+                        categorySums[feeCategory] ?? 0.0,
+                        transferFeeTotal,
+                      );
+                    }
+                    final totalSum = _currentType == 'income'
+                        ? periodMetrics.totalIncome
+                        : periodMetrics.totalExpense;
+
+                    if (categorySums.isEmpty || totalSum <= 0) {
                       return Center(
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
@@ -224,19 +258,6 @@ class _CategoryStatisticsScreenState extends State<CategoryStatisticsScreen> {
                           ],
                         ),
                       );
-                    }
-
-                    final Map<String, double> categorySums = {};
-                    final Map<String, int> storedIconCodes = {};
-                    double totalSum = 0;
-                    for (var tx in filteredData) {
-                      categorySums[tx.category] =
-                          (categorySums[tx.category] ?? 0) + tx.amount;
-                      storedIconCodes.putIfAbsent(
-                        tx.category,
-                        () => tx.categoryIconCode,
-                      );
-                      totalSum += tx.amount;
                     }
 
                     final List<PieChartSectionData> sections = [];

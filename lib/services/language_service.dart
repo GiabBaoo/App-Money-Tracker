@@ -865,6 +865,7 @@ class LanguageService extends ChangeNotifier {
     'Chuyển tiền': 'Transfer',
     'Nhận chuyển tiền': 'Received Transfer',
     'Chuyển ví': 'Wallet Transfer',
+    'Phí chuyển khoản': 'Transfer Fee',
 
     // GROUPS
     'Thiết yếu': 'Essentials',

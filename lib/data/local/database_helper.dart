@@ -138,7 +138,7 @@ class DatabaseHelper {
       'CREATE INDEX idx_transactions_uid_updated ON transactions(uid, updatedAt DESC)',
     );
     await db.execute(
-      'CREATE INDEX idx_transactions_group ON transactions(groupId) WHERE groupId IS NOT NULL AND groupId <> ""',
+      "CREATE INDEX idx_transactions_group ON transactions(groupId) WHERE groupId IS NOT NULL AND groupId <> ''",
     );
 
     // ─── Bảng WALLETS (Nơi chứa tiền / Đa ví) ───
@@ -506,7 +506,7 @@ class DatabaseHelper {
       // 2. Thêm cột walletId vào transactions nếu chưa có
       try {
         await db.execute(
-          'ALTER TABLE transactions ADD COLUMN walletId TEXT DEFAULT ""',
+          "ALTER TABLE transactions ADD COLUMN walletId TEXT DEFAULT ''",
         );
       } catch (e) {
         debugPrint('SQLite: Column walletId may already exist: $e');
@@ -570,7 +570,7 @@ class DatabaseHelper {
     if (oldVersion < 5) {
       try {
         await db.execute(
-          'ALTER TABLE transactions ADD COLUMN location TEXT DEFAULT ""',
+          "ALTER TABLE transactions ADD COLUMN location TEXT DEFAULT ''",
         );
         await db.execute('ALTER TABLE transactions ADD COLUMN latitude REAL');
         await db.execute('ALTER TABLE transactions ADD COLUMN longitude REAL');
@@ -969,7 +969,7 @@ class DatabaseHelper {
           'CREATE INDEX idx_transactions_goal ON transactions(uid, goalId)',
         );
         await txn.execute(
-          'CREATE INDEX idx_transactions_group ON transactions(groupId) WHERE groupId IS NOT NULL AND groupId <> ""',
+          "CREATE INDEX idx_transactions_group ON transactions(groupId) WHERE groupId IS NOT NULL AND groupId <> ''",
         );
 
         // BƯỚC 4: REBUILD BẢNG BUDGETS & GOALS

@@ -15,6 +15,7 @@ import '../../widgets/staggered_list_item.dart';
 import '../../widgets/transaction_item.dart';
 import '../../services/category_style_service.dart';
 import '../../services/financial_calculation_service.dart';
+import '../../utils/finance_precision.dart';
 import 'financial_insights_screen.dart';
 import 'widgets/financial_insights_entry_card.dart';
 
@@ -320,6 +321,7 @@ class StatisticsScreenState extends State<StatisticsScreen>
                   );
               final totalIncome = periodMetrics.totalIncome;
               final totalExpense = periodMetrics.totalExpense;
+              final transferFeeTotal = periodMetrics.transferFeeTotal;
               final savingsRate = periodMetrics.savingsRate;
 
               // Lọc bỏ các giao dịch chuyển tiền nội bộ và phân lập dòng tiền mục tiêu tiết kiệm
@@ -332,7 +334,14 @@ class StatisticsScreenState extends State<StatisticsScreen>
                   .toList();
               final chartPoints = _buildChartData(filtered, range);
               final total = _isExpense ? totalExpense : totalIncome;
-              final categoryGroups = _getCategoryGroups(filtered);
+              final transferFeeEntries = _isExpense && transferFeeTotal > 0
+                  ? _extractTransferFeeEntries(filteredAll)
+                  : const <TransactionModel>[];
+              final categoryGroups = _getCategoryGroups(
+                filtered,
+                transferFeeTotal: _isExpense ? transferFeeTotal : 0.0,
+                transferFeeEntries: transferFeeEntries,
+              );
 
               return SingleChildScrollView(
                 controller: _scrollController,
@@ -424,7 +433,7 @@ class StatisticsScreenState extends State<StatisticsScreen>
                       child: _buildEnhancedTopSection(
                         categoryGroups,
                         total,
-                        actualTx,
+                        filteredAll,
                       ),
                     ),
                   ],
@@ -1370,20 +1379,28 @@ class StatisticsScreenState extends State<StatisticsScreen>
                   !tx.date.isAfter(range.end);
             }).toList();
 
+            final sheetMetrics =
+                FinancialCalculationService.calculatePeriodMetrics(filteredAll);
+            final currentTotalAll = _isExpense
+                ? sheetMetrics.totalExpense
+                : sheetMetrics.totalIncome;
+
             final actualTx = filteredAll
                 .where((tx) => !tx.isAssetReallocation)
                 .toList();
             final filteredByType = actualTx
                 .where((tx) => _isExpense ? !tx.isIncome : tx.isIncome)
                 .toList();
-            final currentTotalAll = filteredByType.fold<double>(
-              0,
-              (sum, tx) => sum + tx.amount,
-            );
 
             var currentCategoryTx = filteredByType
                 .where((tx) => tx.category == initialGroup.category)
                 .toList();
+            if (_isExpense && initialGroup.category == _transferFeeCategory) {
+              currentCategoryTx = [
+                ...currentCategoryTx,
+                ..._extractTransferFeeEntries(filteredAll),
+              ]..sort((a, b) => b.date.compareTo(a.date));
+            }
             // Nếu stream lọc chưa có kết quả (hoặc rỗng do lọc) thì lấy danh sách ban đầu đã lọc của group
             if (currentCategoryTx.isEmpty &&
                 initialGroup.transactions.isNotEmpty) {
@@ -1391,7 +1408,7 @@ class StatisticsScreenState extends State<StatisticsScreen>
             }
             final currentCategoryTotal = currentCategoryTx.fold<double>(
               0,
-              (sum, tx) => sum + tx.amount,
+              (sum, tx) => FinancePrecision.add(sum, tx.amount),
             );
 
             final effectiveTotalAll = currentTotalAll > 0
@@ -2916,9 +2933,88 @@ class StatisticsScreenState extends State<StatisticsScreen>
     return result;
   }
 
+  static const String _transferFeeCategory = 'Phí chuyển khoản';
+
+  /// Tách các khoản phí chuyển khoản dương theo đúng quy tắc ghép cặp của
+  /// [FinancialCalculationService.calculatePeriodMetrics].
+  List<TransactionModel> _extractTransferFeeEntries(
+    List<TransactionModel> transactions,
+  ) {
+    final outByKey = <String, List<TransactionModel>>{};
+    final inByKey = <String, double>{};
+    final unkeyedOuts = <TransactionModel>[];
+    double unkeyedOutSum = 0.0;
+    double unkeyedInSum = 0.0;
+
+    for (final tx in transactions) {
+      if (tx.isDeleted || !tx.isTransfer) continue;
+      final key = tx.transferId;
+      if (key != null && key.isNotEmpty) {
+        if (tx.isIncome) {
+          inByKey[key] = FinancePrecision.add(inByKey[key] ?? 0.0, tx.amount);
+        } else {
+          outByKey.putIfAbsent(key, () => []).add(tx);
+        }
+      } else {
+        if (tx.isIncome) {
+          unkeyedInSum = FinancePrecision.add(unkeyedInSum, tx.amount);
+        } else {
+          unkeyedOuts.add(tx);
+          unkeyedOutSum = FinancePrecision.add(unkeyedOutSum, tx.amount);
+        }
+      }
+    }
+
+    final feeIconCode = CategoryUtils.getCategoryIcon(
+      _transferFeeCategory,
+    ).codePoint;
+    final entries = <TransactionModel>[];
+
+    for (final entry in outByKey.entries) {
+      final matchingIn = inByKey[entry.key];
+      if (matchingIn == null) continue;
+      final outSum = entry.value.fold<double>(
+        0.0,
+        (s, tx) => FinancePrecision.add(s, tx.amount),
+      );
+      final fee = FinancePrecision.subtract(outSum, matchingIn);
+      if (fee > 0) {
+        final refTx = entry.value.first;
+        entries.add(
+          refTx.copyWith(
+            category: _transferFeeCategory,
+            categoryIconCode: feeIconCode,
+            amount: fee,
+          ),
+        );
+      }
+    }
+
+    if (unkeyedOutSum > 0 && unkeyedInSum > 0) {
+      final unkeyedFee = FinancePrecision.subtract(unkeyedOutSum, unkeyedInSum);
+      if (unkeyedFee > 0 && unkeyedOuts.isNotEmpty) {
+        final refTx = unkeyedOuts.first;
+        entries.add(
+          refTx.copyWith(
+            category: _transferFeeCategory,
+            categoryIconCode: feeIconCode,
+            amount: unkeyedFee,
+          ),
+        );
+      }
+    }
+
+    entries.sort((a, b) => b.date.compareTo(a.date));
+    return entries;
+  }
+
   // ════════ NHÓM GIAO DỊCH THEO HẠNG MỤC ════════
 
-  List<_CategoryGroup> _getCategoryGroups(List<TransactionModel> txs) {
+  List<_CategoryGroup> _getCategoryGroups(
+    List<TransactionModel> txs, {
+    double transferFeeTotal = 0.0,
+    List<TransactionModel> transferFeeEntries = const [],
+  }) {
     final Map<String, List<TransactionModel>> map = {};
     for (final tx in txs) {
       map.putIfAbsent(tx.category, () => []).add(tx);
@@ -2929,7 +3025,7 @@ class StatisticsScreenState extends State<StatisticsScreen>
         ..sort((a, b) => b.date.compareTo(a.date));
       final sum = sortedTxs.fold<double>(
         0,
-        (prev, element) => prev + element.amount,
+        (prev, element) => FinancePrecision.add(prev, element.amount),
       );
       // Ưu tiên icon theo cấu hình danh mục hiện tại (user có thể đã đổi icon).
       // Icon lưu trong giao dịch chỉ dùng khi danh mục không còn tồn tại.
@@ -2947,6 +3043,40 @@ class StatisticsScreenState extends State<StatisticsScreen>
         transactions: sortedTxs,
       );
     }).toList();
+
+    if (transferFeeTotal > 0) {
+      final existingIdx = list.indexWhere(
+        (g) => g.category == _transferFeeCategory,
+      );
+      final feeCount = transferFeeEntries.isNotEmpty
+          ? transferFeeEntries.length
+          : 1;
+      if (existingIdx >= 0) {
+        final existing = list[existingIdx];
+        final mergedTxs = [...existing.transactions, ...transferFeeEntries]
+          ..sort((a, b) => b.date.compareTo(a.date));
+        list[existingIdx] = _CategoryGroup(
+          category: _transferFeeCategory,
+          totalAmount: FinancePrecision.add(
+            existing.totalAmount,
+            transferFeeTotal,
+          ),
+          transactionCount: existing.transactionCount + feeCount,
+          icon: existing.icon,
+          transactions: mergedTxs,
+        );
+      } else {
+        list.add(
+          _CategoryGroup(
+            category: _transferFeeCategory,
+            totalAmount: transferFeeTotal,
+            transactionCount: feeCount,
+            icon: CategoryUtils.getCategoryIcon(_transferFeeCategory),
+            transactions: transferFeeEntries,
+          ),
+        );
+      }
+    }
 
     list.sort(
       (a, b) => _isDescending

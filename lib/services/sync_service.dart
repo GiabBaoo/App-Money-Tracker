@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -389,7 +390,7 @@ class SyncService implements ISyncService {
     'group_settlements',
   };
 
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  FirebaseFirestore get _firestore => FirebaseFirestore.instance;
   final DatabaseHelper _dbHelper = DatabaseHelper();
   final ConnectivityService _connectivity = ConnectivityService();
   final SyncLock _syncLock = SyncLock();
@@ -702,6 +703,10 @@ class SyncService implements ISyncService {
   @override
   Future<SyncExecutionReport> syncAllDetailed() async {
     final report = SyncExecutionReport();
+    if (Firebase.apps.isEmpty) {
+      report.uploadError = 'Firebase is not initialized.';
+      return report;
+    }
     if (!_accepting) {
       report.uploadError = 'SyncService is not accepting requests (quiesced).';
       return report;

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../data/local/database_helper.dart';
@@ -303,7 +304,7 @@ class SmartNotificationService {
   Future<bool> checkDailySpendingLimit({
     required double newExpenseAmount,
   }) async {
-    final user = FirebaseAuth.instance.currentUser;
+    final user = Firebase.apps.isNotEmpty ? FirebaseAuth.instance.currentUser : null;
     final uid = user?.uid ?? AuthService().offlineUid;
     if (uid == null) return false;
 
@@ -383,7 +384,7 @@ class SmartNotificationService {
   Future<bool> checkMonthlySpendingLimit({
     required double newExpenseAmount,
   }) async {
-    final user = FirebaseAuth.instance.currentUser;
+    final user = Firebase.apps.isNotEmpty ? FirebaseAuth.instance.currentUser : null;
     final uid = user?.uid ?? AuthService().offlineUid;
     if (uid == null) return false;
 
@@ -456,7 +457,7 @@ class SmartNotificationService {
     required double amount,
     required String category,
   }) async {
-    final user = FirebaseAuth.instance.currentUser;
+    final user = Firebase.apps.isNotEmpty ? FirebaseAuth.instance.currentUser : null;
     final uid = user?.uid ?? AuthService().offlineUid;
     if (uid == null || amount <= 0) return false;
 
@@ -506,7 +507,7 @@ class SmartNotificationService {
 
   /// Nhắc nhở đồng bộ dữ liệu ngoại tuyến nếu có giao dịch offline chưa sync > 2 ngày
   Future<void> checkOfflineSyncReminder() async {
-    final user = FirebaseAuth.instance.currentUser;
+    final user = Firebase.apps.isNotEmpty ? FirebaseAuth.instance.currentUser : null;
     final uid = user?.uid ?? AuthService().offlineUid;
     if (uid == null) return;
 
@@ -639,7 +640,7 @@ class SmartNotificationService {
     required String category,
     required double expenseAmount,
   }) async {
-    final user = FirebaseAuth.instance.currentUser;
+    final user = Firebase.apps.isNotEmpty ? FirebaseAuth.instance.currentUser : null;
     final uid = user?.uid ?? AuthService().offlineUid;
     if (uid == null || expenseAmount <= 0) return;
 

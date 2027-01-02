@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:sqflite/sqflite.dart';
+import '../core/errors/business_exception.dart';
 import '../core/logging/app_logger.dart';
 import '../core/session/session_manager.dart';
 import '../data/local/database_helper.dart';
@@ -203,18 +204,70 @@ class TransactionBalanceService {
         data: row,
       );
 
-      // Bước 4b: Nếu là giao dịch chuyển ví (isTransfer & transferId), đồng bộ vế đối ứng
-      if (oldTx.isTransfer &&
-          oldTx.transferId != null &&
-          oldTx.transferId!.isNotEmpty) {
-        final pairedRows = await txn.query(
-          'transactions',
-          where:
-              'uid = ? AND transferId = ? AND id != ? AND (isDeleted IS NULL OR isDeleted = 0)',
-          whereArgs: [uid, oldTx.transferId, oldTx.id],
-        );
+      // Bước 4b: Nếu là giao dịch chuyển ví (isTransfer), đồng bộ vế đối ứng và bảo toàn phí chuyển khoản
+      if (oldTx.isTransfer) {
+        if (newAmount <= 0) {
+          throw const BusinessException(
+            BusinessErrorCode.invalidAmount,
+            'Số tiền chuyển phải lớn hơn 0',
+          );
+        }
+
+        List<Map<String, Object?>> pairedRows = const [];
+        if (oldTx.transferId != null && oldTx.transferId!.isNotEmpty) {
+          pairedRows = await txn.query(
+            'transactions',
+            where:
+                'uid = ? AND transferId = ? AND id != ? AND (isDeleted IS NULL OR isDeleted = 0)',
+            whereArgs: [uid, oldTx.transferId, oldTx.id],
+          );
+        } else if (oldTx.groupId != null &&
+            oldTx.groupId!.startsWith('transfer_')) {
+          pairedRows = await txn.query(
+            'transactions',
+            where:
+                'uid = ? AND groupId = ? AND id != ? AND (isDeleted IS NULL OR isDeleted = 0)',
+            whereArgs: [uid, oldTx.groupId, oldTx.id],
+          );
+        }
+
         for (final pRow in pairedRows) {
           final pairedOld = TransactionModel.fromSqlite(pRow);
+          if (newWalletId.isNotEmpty && newWalletId == pairedOld.walletId) {
+            throw const BusinessException(
+              BusinessErrorCode.sameWalletTransfer,
+              'Ví nguồn và ví đích không được trùng nhau',
+            );
+          }
+
+          double pairedNewAmount = newAmount;
+          if (oldTx.type == 'expense' && pairedOld.type == 'income') {
+            final existingFee = FinancePrecision.subtract(
+              oldAmount,
+              pairedOld.amount,
+            );
+            if (existingFee > 0) {
+              pairedNewAmount = FinancePrecision.subtract(
+                newAmount,
+                existingFee,
+              );
+              if (pairedNewAmount <= 0) {
+                throw const BusinessException(
+                  BusinessErrorCode.invalidAmount,
+                  'Số tiền chuyển phải lớn hơn phí chuyển khoản hiện tại',
+                );
+              }
+            }
+          } else if (oldTx.type == 'income' && pairedOld.type == 'expense') {
+            final existingFee = FinancePrecision.subtract(
+              pairedOld.amount,
+              oldAmount,
+            );
+            if (existingFee > 0) {
+              pairedNewAmount = FinancePrecision.add(newAmount, existingFee);
+            }
+          }
+
           if (pairedOld.walletId.isNotEmpty) {
             final pRevert = (pairedOld.type == 'income')
                 ? -pairedOld.amount
@@ -222,8 +275,8 @@ class TransactionBalanceService {
             await _adjustWalletInTxn(txn, pairedOld.walletId, pRevert, uid);
 
             final pApply = (pairedOld.type == 'income')
-                ? newAmount
-                : -newAmount;
+                ? pairedNewAmount
+                : -pairedNewAmount;
             await _adjustWalletInTxn(txn, pairedOld.walletId, pApply, uid);
           }
 
@@ -231,7 +284,7 @@ class TransactionBalanceService {
             pairedOld.updatedAt.millisecondsSinceEpoch,
           );
           final pairedNew = pairedOld.copyWith(
-            amount: newAmount,
+            amount: pairedNewAmount,
             date: newTx.date,
             time: newTx.time,
             updatedAt: DateTime.fromMillisecondsSinceEpoch(pairedUpdatedMs),
