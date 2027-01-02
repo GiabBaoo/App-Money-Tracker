@@ -263,22 +263,22 @@ class _BankSmsTransactionCardState extends State<BankSmsTransactionCard> {
                     ? (isDark
                           ? context.colors.surfaceContainerHighest
                           : context.colors.surfaceContainerHigh)
-                    : (isDark ? AppColors.primaryTeal : context.colors.primary),
+                    : context.colors.primary,
                 foregroundColor: _isSaved
                     ? context.colors.onSurfaceVariant
-                    : Colors.white,
+                    : context.colors.onPrimary,
                 elevation: 0,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
                 ),
               ),
               icon: _isSaving
-                  ? const SizedBox(
+                  ? SizedBox(
                       width: 16,
                       height: 16,
                       child: CircularProgressIndicator(
                         strokeWidth: 2,
-                        color: Colors.white,
+                        color: context.colors.onPrimary,
                       ),
                     )
                   : Icon(
@@ -297,7 +297,7 @@ class _BankSmsTransactionCardState extends State<BankSmsTransactionCard> {
                   fontWeight: FontWeight.bold,
                   color: _isSaved
                       ? context.colors.onSurfaceVariant
-                      : Colors.white,
+                      : context.colors.onPrimary,
                 ),
               ),
             ),
@@ -457,9 +457,11 @@ class GroupSplitBillCard extends StatelessWidget {
                         : context.colors.outlineVariant,
                     child: Text(
                       m.name.isNotEmpty ? m.name[0].toUpperCase() : '?',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 11,
-                        color: Colors.white,
+                        color: m.isPayer
+                            ? context.colors.onPrimary
+                            : Colors.white,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
@@ -1127,10 +1129,10 @@ class _SavingsRoadmapCardState extends State<SavingsRoadmapCard> {
                     ? (isDark
                           ? context.colors.surfaceContainerHighest
                           : context.colors.surfaceContainerHigh)
-                    : (isDark ? AppColors.primaryTeal : context.colors.primary),
+                    : context.colors.primary,
                 foregroundColor: _isSaved
                     ? context.colors.onSurfaceVariant
-                    : Colors.white,
+                    : context.colors.onPrimary,
                 elevation: 0,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
@@ -1152,7 +1154,7 @@ class _SavingsRoadmapCardState extends State<SavingsRoadmapCard> {
                   fontWeight: FontWeight.bold,
                   color: _isSaved
                       ? context.colors.onSurfaceVariant
-                      : Colors.white,
+                      : context.colors.onPrimary,
                 ),
               ),
             ),
@@ -2271,19 +2273,19 @@ class _TransferConfirmCardState extends State<TransferConfirmCard> {
               style: ElevatedButton.styleFrom(
                 backgroundColor: _isSuccess
                     ? context.income
-                    : (isDark ? AppColors.primaryTeal : context.colors.primary),
-                foregroundColor: Colors.white,
+                    : context.colors.primary,
+                foregroundColor: context.colors.onPrimary,
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(14),
                 ),
                 elevation: 0,
               ),
               child: _isProcessing
-                  ? const SizedBox(
+                  ? SizedBox(
                       width: 20,
                       height: 20,
                       child: CircularProgressIndicator(
-                        color: Colors.white,
+                        color: context.colors.onPrimary,
                         strokeWidth: 2,
                       ),
                     )
@@ -2297,7 +2299,7 @@ class _TransferConfirmCardState extends State<TransferConfirmCard> {
                                 : 'Confirm Transfer Now'),
                       style: context.textTheme.labelLarge?.copyWith(
                         fontWeight: FontWeight.bold,
-                        color: Colors.white,
+                        color: context.colors.onPrimary,
                       ),
                     ),
             ),

@@ -1249,7 +1249,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                     },
                     style: ElevatedButton.styleFrom(
                       backgroundColor: context.colors.primary,
-                      foregroundColor: Colors.white,
+                      foregroundColor: context.colors.onPrimary,
                       padding: const EdgeInsets.symmetric(vertical: 12),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(14),
@@ -2073,7 +2073,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                                       : Icons.account_balance_wallet_outlined,
                                   size: 14,
                                   color: isSel
-                                      ? Colors.white
+                                      ? context.colors.onPrimary
                                       : context.colors.onSurfaceVariant,
                                 ),
                                 const SizedBox(width: 6),
@@ -2085,7 +2085,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                                             ? FontWeight.bold
                                             : FontWeight.w500,
                                         color: isSel
-                                            ? Colors.white
+                                            ? context.colors.onPrimary
                                             : context.colors.onSurface,
                                       ),
                                 ),
@@ -2141,9 +2141,9 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            const Icon(
+                            Icon(
                               Icons.check_circle_rounded,
-                              color: Colors.white,
+                              color: context.colors.onPrimary,
                               size: 20,
                             ),
                             const SizedBox(width: 8),
@@ -2152,7 +2152,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                                   ? 'Xác nhận lưu vào sổ thu chi'
                                   : 'Confirm Save Transactions',
                               style: context.textTheme.labelLarge?.copyWith(
-                                color: Colors.white,
+                                color: context.colors.onPrimary,
                                 fontWeight: FontWeight.bold,
                               ),
                             ),
@@ -2219,7 +2219,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final primaryColor = Theme.of(context).primaryColor;
+    final primaryColor = context.colors.primary;
 
     return Scaffold(
       backgroundColor: isDark ? AppColors.bgDark : const Color(0xFFF8FAFB),
@@ -2942,10 +2942,10 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                         ),
                       ],
                     ),
-                    child: const Icon(
+                    child: Icon(
                       Icons.auto_awesome,
                       size: 16,
-                      color: Colors.white,
+                      color: context.colors.onPrimary,
                     ),
                   ),
                 Flexible(
@@ -3410,13 +3410,11 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                             horizontal: 16,
                           ),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF438883),
+                            color: primaryColor,
                             borderRadius: BorderRadius.circular(12),
                             boxShadow: [
                               BoxShadow(
-                                color: const Color(
-                                  0xFF438883,
-                                ).withValues(alpha: 0.3),
+                                color: primaryColor.withValues(alpha: 0.3),
                                 blurRadius: 6,
                                 offset: const Offset(0, 2),
                               ),
@@ -3425,9 +3423,9 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              const Icon(
+                              Icon(
                                 Icons.edit_note_rounded,
-                                color: Colors.white,
+                                color: context.colors.onPrimary,
                                 size: 18,
                               ),
                               const SizedBox(width: 8),
@@ -3435,8 +3433,8 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                                 isVi
                                     ? 'Mở form điền sẵn để nhập số tiền'
                                     : 'Open form to enter amount',
-                                style: const TextStyle(
-                                  color: Colors.white,
+                                style: TextStyle(
+                                  color: context.colors.onPrimary,
                                   fontWeight: FontWeight.bold,
                                   fontSize: 13,
                                 ),
@@ -3486,18 +3484,14 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                                 ),
                                 decoration: BoxDecoration(
                                   color: isSelected
-                                      ? (isDark
-                                            ? AppColors.primaryTeal
-                                            : const Color(0xFF438883))
+                                      ? primaryColor
                                       : (isDark
                                             ? AppColors.surfaceElevatedDark
                                             : Colors.grey.shade200),
                                   borderRadius: BorderRadius.circular(14),
                                   border: Border.all(
                                     color: isSelected
-                                        ? (isDark
-                                              ? AppColors.primaryTealVibrant
-                                              : const Color(0xFF438883))
+                                        ? primaryColor
                                         : (isDark
                                               ? context.colors.outline
                                                     .withValues(alpha: 0.25)
@@ -3515,7 +3509,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                                                 .account_balance_wallet_outlined,
                                       size: 13,
                                       color: isSelected
-                                          ? Colors.white
+                                          ? context.colors.onPrimary
                                           : (isDark
                                                 ? AppColors.textPrimaryDark
                                                 : Colors.black87),
@@ -3529,7 +3523,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                                             ? FontWeight.bold
                                             : FontWeight.w500,
                                         color: isSelected
-                                            ? Colors.white
+                                            ? context.colors.onPrimary
                                             : (isDark
                                                   ? AppColors.textPrimaryDark
                                                   : Colors.black87),
@@ -3680,13 +3674,11 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                             horizontal: 12,
                           ),
                           decoration: BoxDecoration(
-                            color: const Color(0xFF438883),
+                            color: primaryColor,
                             borderRadius: BorderRadius.circular(12),
                             boxShadow: [
                               BoxShadow(
-                                color: const Color(
-                                  0xFF438883,
-                                ).withValues(alpha: 0.3),
+                                color: primaryColor.withValues(alpha: 0.3),
                                 blurRadius: 6,
                                 offset: const Offset(0, 2),
                               ),
@@ -3695,9 +3687,9 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              const Icon(
+                              Icon(
                                 Icons.visibility_rounded,
-                                color: Colors.white,
+                                color: context.colors.onPrimary,
                                 size: 16,
                               ),
                               const SizedBox(width: 6),
@@ -3705,8 +3697,8 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                                 isVi
                                     ? 'Xem giao dịch vừa lưu'
                                     : 'View saved transaction',
-                                style: const TextStyle(
-                                  color: Colors.white,
+                                style: TextStyle(
+                                  color: context.colors.onPrimary,
                                   fontSize: 12,
                                   fontWeight: FontWeight.bold,
                                 ),
@@ -4129,7 +4121,9 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                               isVi ? '⚡ Ghi vào Hôm nay' : '⚡ Record as Today',
                               style: context.textTheme.labelSmall?.copyWith(
                                 fontWeight: FontWeight.bold,
-                                color: isToday ? Colors.white : context.warning,
+                                color: isToday
+                                    ? context.colors.onPrimary
+                                    : context.warning,
                               ),
                             ),
                           ),
@@ -4160,7 +4154,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                               style: context.textTheme.labelSmall?.copyWith(
                                 fontWeight: FontWeight.bold,
                                 color: !isToday
-                                    ? Colors.white
+                                    ? context.colors.onPrimary
                                     : context.warning,
                               ),
                             ),
@@ -4336,8 +4330,8 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                     isVi
                         ? 'Xuất báo cáo kỳ này (${report.requestedExportFormat?.label ?? "PDF/Excel/CSV/JSON"})'
                         : 'Export this period (${report.requestedExportFormat?.label ?? "PDF/Excel/CSV/JSON"})',
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: context.colors.onPrimary,
                       fontWeight: FontWeight.bold,
                       fontSize: 12.5,
                     ),
@@ -4565,9 +4559,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
               label,
               style: TextStyle(
                 fontSize: 10,
-                color: isDark
-                    ? AppColors.textMutedDark
-                    : context.colors.onSurfaceVariant,
+                color: context.colors.onSurfaceVariant,
               ),
             ),
           ],
@@ -4972,16 +4964,16 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            const Icon(
+                            Icon(
                               Icons.arrow_upward_rounded,
-                              color: Colors.white,
+                              color: context.colors.onPrimary,
                               size: 19,
                             ),
                             const SizedBox(width: 6),
                             Text(
                               isVi ? 'Gửi ngay' : 'Send Now',
-                              style: const TextStyle(
-                                color: Colors.white,
+                              style: TextStyle(
+                                color: context.colors.onPrimary,
                                 fontWeight: FontWeight.bold,
                                 fontSize: 14,
                               ),
@@ -5028,9 +5020,9 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
               ),
               child: Row(
                 children: [
-                  const Icon(
+                  Icon(
                     Icons.timer_outlined,
-                    color: Colors.white,
+                    color: context.colors.onPrimary,
                     size: 18,
                   ),
                   const SizedBox(width: 8),
@@ -5039,8 +5031,8 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                       isVi
                           ? 'Rảnh tay: Tự động lưu sau $_autoSaveCountdown giây...'
                           : 'Hands-free: Auto-saving in $_autoSaveCountdown s...',
-                      style: const TextStyle(
-                        color: Colors.white,
+                      style: TextStyle(
+                        color: context.colors.onPrimary,
                         fontSize: 12.5,
                         fontWeight: FontWeight.w600,
                       ),
@@ -5064,10 +5056,13 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                     ),
                     child: Text(
                       isVi ? 'Lưu ngay' : 'Save now',
-                      style: const TextStyle(
-                        color: Colors.amberAccent,
+                      style: TextStyle(
+                        color: isDark
+                            ? context.colors.onPrimary
+                            : Colors.amberAccent,
                         fontWeight: FontWeight.bold,
                         fontSize: 12,
+                        decoration: isDark ? TextDecoration.underline : null,
                       ),
                     ),
                   ),
@@ -5077,12 +5072,12 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
                     child: Container(
                       padding: const EdgeInsets.all(4),
                       decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.2),
+                        color: context.colors.onPrimary.withValues(alpha: 0.2),
                         shape: BoxShape.circle,
                       ),
-                      child: const Icon(
+                      child: Icon(
                         Icons.close_rounded,
-                        color: Colors.white,
+                        color: context.colors.onPrimary,
                         size: 14,
                       ),
                     ),
