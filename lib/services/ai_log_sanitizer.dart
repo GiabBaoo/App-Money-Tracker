@@ -65,12 +65,13 @@ class AiLogSanitizer {
   }
 
   /// Tạo dòng log có cấu trúc an toàn: chỉ gồm operation, model, statusCode,
-  /// loại lỗi và correlationId ngẫu nhiên.
+  /// loại lỗi, thời lượng (elapsedMs) và correlationId ngẫu nhiên.
   static String formatRedactedLog({
     required String operation,
     String? model,
     int? statusCode,
     required AiErrorKind errorKind,
+    int? elapsedMs,
     String? correlationId,
   }) {
     final cid = correlationId ?? generateCorrelationId();
@@ -79,6 +80,7 @@ class AiLogSanitizer {
       if (model != null && model.trim().isNotEmpty) 'model=${model.trim()}',
       if (statusCode != null) 'status=$statusCode',
       'kind=${errorKind.name}',
+      if (elapsedMs != null) 'elapsedMs=$elapsedMs',
       'cid=$cid',
     ];
     return 'GeminiAiService [${parts.join(' ')}]';
@@ -129,6 +131,7 @@ class AiLogSanitizer {
     String? model,
     int? statusCode,
     required AiErrorKind errorKind,
+    int? elapsedMs,
     String? correlationId,
   }) {
     final line = formatRedactedLog(
@@ -136,6 +139,7 @@ class AiLogSanitizer {
       model: model,
       statusCode: statusCode,
       errorKind: errorKind,
+      elapsedMs: elapsedMs,
       correlationId: correlationId,
     );
     final sink = _logSinkForTesting;

@@ -352,7 +352,9 @@ void main() {
               GeminiTransport.primaryModel,
               GeminiTransport.fallbackModel,
             ],
-            retryDelay: Duration.zero,
+            retryPolicy: const GeminiRetryPolicy.nluCompatibility(
+              retryDelay: Duration.zero,
+            ),
           );
           expect(mockClient.requests, hasLength(1));
           return res;
@@ -421,7 +423,9 @@ void main() {
             GeminiTransport.primaryModel,
             GeminiTransport.fallbackModel,
           ],
-          retryDelay: Duration.zero,
+          retryPolicy: const GeminiRetryPolicy.nluCompatibility(
+            retryDelay: Duration.zero,
+          ),
         );
 
         expect(res.isDenied, isTrue);
@@ -621,16 +625,48 @@ void main() {
             GeminiTransport.primaryModel,
             GeminiTransport.fallbackModel,
           ],
-          retryDelay: Duration.zero,
+          retryPolicy: const GeminiRetryPolicy.nluCompatibility(
+            retryDelay: Duration.zero,
+          ),
         );
         expect(authRes.isSuccess, isFalse);
         expect(authRes.errorKind, AiErrorKind.auth);
+        expect(authRes.error?.type, GeminiTransportErrorType.unauthenticated);
         expect(authClient.requests, hasLength(1));
+
+        // 403 -> tách riêng forbidden và không failover
+        final forbiddenClient = _MockGeminiHttpClient((req, idx) async {
+          return http.Response('{"error":"api disabled $secretKey"}', 403);
+        });
+        final forbiddenTransport = GeminiTransport(
+          client: forbiddenClient,
+          configService: config,
+          consentService: consent,
+          isOnlineProvider: () => true,
+        );
+        final forbiddenRes = await forbiddenTransport.generateContent(
+          bodyPayload: _samplePayload(),
+          feature: CloudAiFeature.chat,
+          operation: 'forbidden_check',
+          candidateModels: const [
+            GeminiTransport.primaryModel,
+            GeminiTransport.fallbackModel,
+          ],
+          retryPolicy: const GeminiRetryPolicy.nluCompatibility(
+            retryDelay: Duration.zero,
+          ),
+        );
+        expect(forbiddenRes.isSuccess, isFalse);
+        expect(forbiddenRes.error?.type, GeminiTransportErrorType.forbidden);
+        expect(forbiddenRes.error?.statusCode, 403);
+        expect(forbiddenClient.requests, hasLength(1));
 
         // Timeout ở model 1 -> failover sang model 2 thành công
         final timeoutClient = _MockGeminiHttpClient((req, idx) async {
           if (idx == 0) {
-            throw TimeoutException('Timed out https://generativelanguage.googleapis.com?key=$secretKey');
+            throw TimeoutException(
+              'Timed out https://generativelanguage.googleapis.com?key=$secretKey',
+            );
           }
           return _okGeminiResponse('OK_AFTER_TIMEOUT');
         });
@@ -648,7 +684,9 @@ void main() {
             GeminiTransport.primaryModel,
             GeminiTransport.fallbackModel,
           ],
-          retryDelay: Duration.zero,
+          retryPolicy: const GeminiRetryPolicy.nluCompatibility(
+            retryDelay: Duration.zero,
+          ),
         );
         expect(timeoutRes.isSuccess, isTrue);
         expect(timeoutRes.text, 'OK_AFTER_TIMEOUT');
@@ -658,9 +696,506 @@ void main() {
         final allLogs = capturedLogs.join('\n');
         expect(allLogs, contains('kind=auth'));
         expect(allLogs, contains('kind=timeout'));
+        expect(allLogs, contains('elapsedMs='));
         expect(allLogs, contains('cid=corr_'));
         expect(allLogs, isNot(contains(secretKey)));
         expect(allLogs, isNot(contains('?key=')));
+      },
+    );
+
+    test(
+      'typed error mapping đầy đủ cho 400, 401, 403, 404, 429, 5xx và empty/malformed response',
+      () async {
+        await enableFullCloudAccess();
+
+        final statusCases = <int, GeminiTransportErrorType>{
+          400: GeminiTransportErrorType.invalidRequest,
+          401: GeminiTransportErrorType.unauthenticated,
+          403: GeminiTransportErrorType.forbidden,
+          404: GeminiTransportErrorType.modelNotFound,
+          429: GeminiTransportErrorType.rateLimited,
+          500: GeminiTransportErrorType.serverUnavailable,
+          503: GeminiTransportErrorType.serverUnavailable,
+        };
+
+        for (final entry in statusCases.entries) {
+          final client = _MockGeminiHttpClient((req, idx) async {
+            return http.Response('{"error":"code ${entry.key}"}', entry.key);
+          });
+          final transport = GeminiTransport(
+            client: client,
+            configService: config,
+            consentService: consent,
+            isOnlineProvider: () => true,
+            delayProvider: (_) async {},
+          );
+          final res = await transport.generateContent(
+            bodyPayload: _samplePayload(),
+            feature: CloudAiFeature.chat,
+            operation: 'typed_status_${entry.key}',
+            candidateModels: const [GeminiTransport.primaryModel],
+            retryPolicy: const GeminiRetryPolicy(
+              maxAttemptsPerModel: 1,
+              maxTotalAttempts: 1,
+              failoverOnRateLimit: false,
+              failoverOnServerError: false,
+              failoverOnNotFound: false,
+              failoverOnBadRequest: false,
+            ),
+          );
+          expect(res.isSuccess, isFalse);
+          expect(res.error?.type, entry.value, reason: 'HTTP ${entry.key}');
+          expect(res.error?.statusCode, entry.key);
+          expect(res.error?.correlationId, startsWith('corr_'));
+          expect(res.error?.userMessage, isNotEmpty);
+        }
+
+        // Empty candidates
+        final emptyClient = _MockGeminiHttpClient((req, idx) async {
+          return http.Response('{"candidates":[]}', 200);
+        });
+        final emptyRes =
+            await GeminiTransport(
+              client: emptyClient,
+              configService: config,
+              consentService: consent,
+              isOnlineProvider: () => true,
+            ).generateContent(
+              bodyPayload: _samplePayload(),
+              feature: CloudAiFeature.chat,
+              operation: 'empty_candidates',
+              candidateModels: const [GeminiTransport.primaryModel],
+              retryPolicy: const GeminiRetryPolicy.standard(),
+            );
+        expect(emptyRes.isSuccess, isFalse);
+        expect(
+          emptyRes.error?.type,
+          GeminiTransportErrorType.emptyOrInvalidResponse,
+        );
+
+        // Malformed JSON
+        final badJsonClient = _MockGeminiHttpClient((req, idx) async {
+          return http.Response('{not-valid-json', 200);
+        });
+        final badJsonRes =
+            await GeminiTransport(
+              client: badJsonClient,
+              configService: config,
+              consentService: consent,
+              isOnlineProvider: () => true,
+            ).generateContent(
+              bodyPayload: _samplePayload(),
+              feature: CloudAiFeature.chat,
+              operation: 'malformed_json',
+              candidateModels: const [GeminiTransport.primaryModel],
+              retryPolicy: const GeminiRetryPolicy.standard(),
+            );
+        expect(badJsonRes.isSuccess, isFalse);
+        expect(
+          badJsonRes.error?.type,
+          GeminiTransportErrorType.emptyOrInvalidResponse,
+        );
+      },
+    );
+
+    test(
+      '429 đọc Retry-After (giây & HTTP-date), clamp hữu hạn và standard policy không failover sang model khác',
+      () async {
+        await enableFullCloudAccess();
+
+        final fixedNow = DateTime.utc(2027, 1, 2, 6, 0, 0);
+        expect(
+          GeminiTransport.parseRetryAfter('7', now: fixedNow),
+          const Duration(seconds: 7),
+        );
+        expect(
+          GeminiTransport.parseRetryAfter(
+            HttpDate.format(fixedNow.add(const Duration(seconds: 12))),
+            now: fixedNow,
+          ),
+          const Duration(seconds: 12),
+        );
+        expect(
+          GeminiTransport.parseRetryAfter('-5', now: fixedNow),
+          Duration.zero,
+        );
+        expect(GeminiTransport.parseRetryAfter('invalid', now: fixedNow), isNull);
+
+        // 1. 429 với Retry-After dạng số giây (quá lớn -> bị clamp theo maxRetryAfter), retry đúng model hiện tại
+        final recordedDelays = <Duration>[];
+        final retryAfterClient = _MockGeminiHttpClient((req, idx) async {
+          if (idx == 0) {
+            return http.Response(
+              '{"error":"rate_limited"}',
+              429,
+              headers: {'retry-after': '120'},
+            );
+          }
+          return _okGeminiResponse('OK_AFTER_RETRY_AFTER');
+        });
+        final transport = GeminiTransport(
+          client: retryAfterClient,
+          configService: config,
+          consentService: consent,
+          isOnlineProvider: () => true,
+          delayProvider: (d) async => recordedDelays.add(d),
+          clockProvider: () => fixedNow,
+        );
+
+        final okRes = await transport.generateContent(
+          bodyPayload: _samplePayload(),
+          feature: CloudAiFeature.chat,
+          operation: 'retry_after_seconds',
+          candidateModels: const [
+            GeminiTransport.primaryModel,
+            GeminiTransport.fallbackModel,
+          ],
+          retryPolicy: const GeminiRetryPolicy.standard(
+            maxAttemptsPerModel: 2,
+            maxRetryAfter: Duration(seconds: 15),
+          ),
+        );
+        expect(okRes.isSuccess, isTrue);
+        expect(okRes.text, 'OK_AFTER_RETRY_AFTER');
+        expect(recordedDelays, equals([const Duration(seconds: 15)]));
+        expect(retryAfterClient.requests, hasLength(2));
+        expect(
+          retryAfterClient.requests[1].url.path,
+          contains(GeminiTransport.primaryModel),
+        );
+
+        // 2. 429 liên tục với HTTP-date: standard policy không failover sang model thứ 2 và trả về retryAfter typed
+        recordedDelays.clear();
+        final httpDateHeader = HttpDate.format(
+          fixedNow.add(const Duration(seconds: 9)),
+        );
+        final quotaExhaustedClient = _MockGeminiHttpClient((req, idx) async {
+          return http.Response(
+            '{"error":"quota_exhausted"}',
+            429,
+            headers: {'Retry-After': httpDateHeader},
+          );
+        });
+        final quotaTransport = GeminiTransport(
+          client: quotaExhaustedClient,
+          configService: config,
+          consentService: consent,
+          isOnlineProvider: () => true,
+          delayProvider: (d) async => recordedDelays.add(d),
+          clockProvider: () => fixedNow,
+        );
+
+        final errRes = await quotaTransport.generateContent(
+          bodyPayload: _samplePayload(),
+          feature: CloudAiFeature.chat,
+          operation: 'retry_after_http_date',
+          candidateModels: const [
+            GeminiTransport.primaryModel,
+            GeminiTransport.fallbackModel,
+          ],
+          retryPolicy: const GeminiRetryPolicy.standard(maxAttemptsPerModel: 2),
+        );
+        expect(errRes.isSuccess, isFalse);
+        expect(errRes.error?.type, GeminiTransportErrorType.rateLimited);
+        expect(errRes.error?.retryAfter, const Duration(seconds: 9));
+        expect(recordedDelays, equals([const Duration(seconds: 9)]));
+        // Chỉ thử model 1 (2 lần), KHÔNG failover sang fallbackModel với cùng quota
+        expect(quotaExhaustedClient.requests, hasLength(2));
+        expect(
+          quotaExhaustedClient.requests.every(
+            (r) => r.url.path.contains(GeminiTransport.primaryModel),
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'backoff mũ hữu hạn bị giới hạn trần và không bao giờ retry vô hạn',
+      () async {
+        await enableFullCloudAccess();
+
+        const policy = GeminiRetryPolicy(
+          maxAttemptsPerModel: 99, // bị clamp về hardCapAttemptsPerModel (5)
+          maxTotalAttempts: 99, // bị clamp về hardCapTotalAttempts (12)
+          initialBackoff: Duration(milliseconds: 100),
+          maxBackoff: Duration(milliseconds: 350),
+          retryOnServerError: true,
+          failoverOnServerError: true,
+        );
+        expect(policy.computeBackoff(0), const Duration(milliseconds: 100));
+        expect(policy.computeBackoff(1), const Duration(milliseconds: 200));
+        expect(policy.computeBackoff(2), const Duration(milliseconds: 350));
+        expect(policy.computeBackoff(3), const Duration(milliseconds: 350));
+
+        final recordedDelays = <Duration>[];
+        final always503Client = _MockGeminiHttpClient((req, idx) async {
+          return http.Response('{"error":"unavailable"}', 503);
+        });
+        final transport = GeminiTransport(
+          client: always503Client,
+          configService: config,
+          consentService: consent,
+          isOnlineProvider: () => true,
+          delayProvider: (d) async => recordedDelays.add(d),
+        );
+
+        final res = await transport.generateContent(
+          bodyPayload: _samplePayload(),
+          feature: CloudAiFeature.chat,
+          operation: 'bounded_backoff',
+          candidateModels: const [GeminiTransport.primaryModel],
+          retryPolicy: policy,
+        );
+
+        expect(res.isSuccess, isFalse);
+        expect(res.error?.type, GeminiTransportErrorType.serverUnavailable);
+        expect(
+          always503Client.requests,
+          hasLength(GeminiRetryPolicy.hardCapAttemptsPerModel),
+        );
+        expect(
+          recordedDelays,
+          equals([
+            const Duration(milliseconds: 100),
+            const Duration(milliseconds: 200),
+            const Duration(milliseconds: 350),
+            const Duration(milliseconds: 350),
+          ]),
+        );
+      },
+    );
+
+    test(
+      'cancellation ngăn attempt đầu tiên, ngăn retry/failover và đánh thức ngay khi đang chờ backoff',
+      () async {
+        await enableFullCloudAccess();
+
+        // 1. Đã cancel trước khi gửi -> 0 HTTP
+        final preCancelledToken = GeminiCancellationToken()..cancel();
+        final neverCalledClient = _MockGeminiHttpClient((req, idx) async {
+          fail('Không được gọi HTTP khi token đã cancelled');
+        });
+        final preRes =
+            await GeminiTransport(
+              client: neverCalledClient,
+              configService: config,
+              consentService: consent,
+              isOnlineProvider: () => true,
+            ).generateContent(
+              bodyPayload: _samplePayload(),
+              feature: CloudAiFeature.chat,
+              operation: 'pre_cancel',
+              candidateModels: const [GeminiTransport.primaryModel],
+              cancellationToken: preCancelledToken,
+            );
+        expect(preRes.isCancelled, isTrue);
+        expect(preRes.error?.type, GeminiTransportErrorType.cancelled);
+        expect(neverCalledClient.requests, isEmpty);
+
+        // 2. Cancel ngay khi đang chờ Retry-After/backoff -> dừng ngay, không gửi attempt 2 hay failover
+        final midToken = GeminiCancellationToken();
+        final waitStarted = Completer<void>();
+        final neverFinishDelay = Completer<void>();
+
+        final cancelMidClient = _MockGeminiHttpClient((req, idx) async {
+          if (idx == 0) {
+            return http.Response(
+              '{"error":"rate_limited"}',
+              429,
+              headers: {'retry-after': '30'},
+            );
+          }
+          fail('Không được gửi retry/failover sau khi cancellationToken bị hủy');
+        });
+
+        final midTransport = GeminiTransport(
+          client: cancelMidClient,
+          configService: config,
+          consentService: consent,
+          isOnlineProvider: () => true,
+          delayProvider: (d) {
+            if (!waitStarted.isCompleted) waitStarted.complete();
+            return neverFinishDelay.future;
+          },
+        );
+
+        final midFuture = midTransport.generateContent(
+          bodyPayload: _samplePayload(),
+          feature: CloudAiFeature.chat,
+          operation: 'cancel_during_backoff',
+          candidateModels: const [
+            GeminiTransport.primaryModel,
+            GeminiTransport.fallbackModel,
+          ],
+          retryPolicy: const GeminiRetryPolicy.standard(maxAttemptsPerModel: 2),
+          cancellationToken: midToken,
+        );
+
+        await waitStarted.future;
+        midToken.cancel();
+
+        final midRes = await midFuture;
+        expect(midRes.isCancelled, isTrue);
+        expect(midRes.error?.type, GeminiTransportErrorType.cancelled);
+        expect(cancelMidClient.requests, hasLength(1));
+
+        // 3. Cancel trong lúc request in-flight -> bỏ response, không trả text
+        final inFlightToken = GeminiCancellationToken();
+        final reqStarted = Completer<void>();
+        final releaseResp = Completer<http.Response>();
+        final inFlightClient = _MockGeminiHttpClient((req, idx) async {
+          if (!reqStarted.isCompleted) reqStarted.complete();
+          return releaseResp.future;
+        });
+
+        final inFlightFuture =
+            GeminiTransport(
+              client: inFlightClient,
+              configService: config,
+              consentService: consent,
+              isOnlineProvider: () => true,
+            ).generateContent(
+              bodyPayload: _samplePayload(),
+              feature: CloudAiFeature.chat,
+              operation: 'cancel_in_flight',
+              candidateModels: const [GeminiTransport.primaryModel],
+              cancellationToken: inFlightToken,
+            );
+
+        await reqStarted.future;
+        inFlightToken.cancel();
+        releaseResp.complete(_okGeminiResponse('MUST_BE_DISCARDED_ON_CANCEL'));
+
+        final inFlightRes = await inFlightFuture;
+        expect(inFlightRes.isCancelled, isTrue);
+        expect(inFlightRes.text, isNull);
+      },
+    );
+
+    test(
+      'nhiều request đồng thời không dùng nhầm API key, phiên UID/epoch, consent hay cancellation token',
+      () async {
+        const keyA = 'AIzaSyConcurrentUserAKey11112222';
+        const keyB = 'AIzaSyConcurrentUserBKey33334444';
+
+        // 1. Concurrent UID A -> chuyển sang UID B giữa chừng -> gọi UID B song song
+        await enableFullCloudAccess(
+          uid: 'uid_concurrent_A',
+          feature: CloudAiFeature.chat,
+          apiKey: keyA,
+        );
+
+        final reqAStarted = Completer<void>();
+        final releaseA = Completer<http.Response>();
+        final releaseB = Completer<http.Response>();
+
+        final switchClient = _MockGeminiHttpClient((req, idx) async {
+          if (idx == 0) {
+            if (!reqAStarted.isCompleted) reqAStarted.complete();
+            return releaseA.future;
+          }
+          return releaseB.future;
+        });
+
+        final transport = GeminiTransport(
+          client: switchClient,
+          configService: config,
+          consentService: consent,
+          isOnlineProvider: () => true,
+        );
+
+        final futureA = transport.generateContent(
+          bodyPayload: _samplePayload(),
+          feature: CloudAiFeature.chat,
+          operation: 'concurrent_A',
+          candidateModels: const [GeminiTransport.primaryModel],
+        );
+        await reqAStarted.future;
+
+        // Đổi sang UID B với key riêng khi request A vẫn đang bay
+        SessionManager.instance.beginSwitch();
+        await enableFullCloudAccess(
+          uid: 'uid_concurrent_B',
+          feature: CloudAiFeature.chat,
+          apiKey: keyB,
+        );
+
+        final futureB = transport.generateContent(
+          bodyPayload: _samplePayload(),
+          feature: CloudAiFeature.chat,
+          operation: 'concurrent_B',
+          candidateModels: const [GeminiTransport.primaryModel],
+        );
+
+        // Hoàn tất cả hai phản hồi theo thứ tự A trước, B sau
+        releaseA.complete(_okGeminiResponse('RESPONSE_BELONGS_TO_A'));
+        releaseB.complete(_okGeminiResponse('RESPONSE_BELONGS_TO_B'));
+
+        final resA = await futureA;
+        final resB = await futureB;
+
+        // Header từng request đúng key của phiên lúc gọi
+        expect(switchClient.requests, hasLength(2));
+        expect(switchClient.requests[0].headers['x-goog-api-key'], keyA);
+        expect(switchClient.requests[1].headers['x-goog-api-key'], keyB);
+
+        // A bị từ chối vì phiên đã đổi; B thành công với đúng dữ liệu của B
+        expect(resA.isDenied, isTrue);
+        expect(resA.denialReason, CloudAiAccessDenialReason.unauthenticated);
+        expect(resA.text, isNull);
+        expect(resB.isSuccess, isTrue);
+        expect(resB.text, 'RESPONSE_BELONGS_TO_B');
+
+        // 2. Cùng UID: 2 request song song (chat & receiptOcr), chỉ revoke receiptOcr + chỉ cancel token 1
+        await consent.grant(CloudAiFeature.receiptOcr);
+        final chatStarted = Completer<void>();
+        final ocrStarted = Completer<void>();
+        final releaseChat = Completer<http.Response>();
+        final releaseOcr = Completer<http.Response>();
+
+        final featureClient = _MockGeminiHttpClient((req, idx) async {
+          if (idx == 0) {
+            if (!chatStarted.isCompleted) chatStarted.complete();
+            return releaseChat.future;
+          }
+          if (!ocrStarted.isCompleted) ocrStarted.complete();
+          return releaseOcr.future;
+        });
+
+        final featureTransport = GeminiTransport(
+          client: featureClient,
+          configService: config,
+          consentService: consent,
+          isOnlineProvider: () => true,
+        );
+
+        final chatFuture = featureTransport.generateContent(
+          bodyPayload: _samplePayload(),
+          feature: CloudAiFeature.chat,
+          operation: 'concurrent_chat',
+          candidateModels: const [GeminiTransport.primaryModel],
+        );
+        final ocrFuture = featureTransport.generateContent(
+          bodyPayload: _samplePayload(),
+          feature: CloudAiFeature.receiptOcr,
+          operation: 'concurrent_ocr',
+          candidateModels: const [GeminiTransport.primaryModel],
+        );
+
+        await Future.wait([chatStarted.future, ocrStarted.future]);
+        await consent.revoke(CloudAiFeature.receiptOcr);
+
+        releaseChat.complete(_okGeminiResponse('CHAT_STILL_OK'));
+        releaseOcr.complete(_okGeminiResponse('OCR_MUST_BE_DROPPED'));
+
+        final chatRes = await chatFuture;
+        final ocrRes = await ocrFuture;
+        expect(chatRes.isSuccess, isTrue);
+        expect(chatRes.text, 'CHAT_STILL_OK');
+        expect(ocrRes.isDenied, isTrue);
+        expect(ocrRes.denialReason, CloudAiAccessDenialReason.consentNotGranted);
+        expect(ocrRes.text, isNull);
       },
     );
   });
