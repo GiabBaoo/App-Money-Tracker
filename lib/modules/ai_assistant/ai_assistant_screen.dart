@@ -512,7 +512,7 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
     );
 
     // Xử lý các tác vụ điều khiển ứng dụng
-    SpendingReportResult? reportResult;
+    SpendingReportResult? reportResult = result.spendingReport;
     FinancialAdviceResult? adviceResult = result.financialAdvice;
 
     if (result.actionType == AiActionType.changeTheme &&
@@ -522,8 +522,9 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
         result.language != null) {
       await AiActionHandler().changeLanguage(result.language!);
     } else if (result.actionType == AiActionType.spendingReport) {
-      reportResult = await AiActionHandler().generateSpendingReport(
-        result.reportPeriod ?? 'today',
+      reportResult ??= await AiActionHandler().generateSpendingReport(
+        result.reportPeriod ?? query,
+        rawQuery: query,
       );
     } else if (result.actionType == AiActionType.financialAdvice) {
       adviceResult ??= await AiActionHandler().generateFinancialAdvice(
@@ -532,7 +533,19 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
     } else if (result.actionType == AiActionType.navigateScreen &&
         result.navigationTarget != null) {
       if (mounted) {
-        AiActionHandler().navigateToScreen(context, result.navigationTarget!);
+        final exportRange =
+            reportResult?.periodStart != null && reportResult?.periodEnd != null
+            ? DateTimeRange(
+                start: reportResult!.periodStart!,
+                end: reportResult.periodEnd!,
+              )
+            : null;
+        AiActionHandler().navigateToScreen(
+          context,
+          result.navigationTarget!,
+          exportDateRange: exportRange,
+          exportFormat: reportResult?.requestedExportFormat,
+        );
       }
     }
 
@@ -4198,13 +4211,26 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
               Icon(Icons.bar_chart_rounded, color: primaryColor, size: 20),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(
-                  isVi
-                      ? 'Báo cáo: ${report.periodText}'
-                      : 'Report: ${report.periodText}',
-                  style: context.textTheme.titleSmall?.copyWith(
-                    fontWeight: FontWeight.bold,
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      isVi
+                          ? 'Báo cáo: ${report.periodText}'
+                          : 'Report: ${report.periodText}',
+                      style: context.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    if (report.rangeDisplay != null &&
+                        report.rangeDisplay!.isNotEmpty)
+                      Text(
+                        report.rangeDisplay!,
+                        style: context.textTheme.labelSmall?.copyWith(
+                          color: context.colors.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
                 ),
               ),
               Container(
@@ -4285,6 +4311,42 @@ class _AiAssistantScreenState extends State<AiAssistantScreen>
             ),
           ],
           const SizedBox(height: 12),
+          if (report.periodStart != null && report.periodEnd != null) ...[
+            AnimatedScaleButton(
+              onTap: () {
+                AiActionHandler().navigateToScreen(
+                  context,
+                  'exportReport',
+                  exportDateRange: DateTimeRange(
+                    start: report.periodStart!,
+                    end: report.periodEnd!,
+                  ),
+                  exportFormat: report.requestedExportFormat,
+                );
+              },
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                decoration: BoxDecoration(
+                  color: primaryColor,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Center(
+                  child: Text(
+                    isVi
+                        ? 'Xuất báo cáo kỳ này (${report.requestedExportFormat?.label ?? "PDF/Excel/CSV/JSON"})'
+                        : 'Export this period (${report.requestedExportFormat?.label ?? "PDF/Excel/CSV/JSON"})',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12.5,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
           AnimatedScaleButton(
             onTap: () {
               Navigator.push(

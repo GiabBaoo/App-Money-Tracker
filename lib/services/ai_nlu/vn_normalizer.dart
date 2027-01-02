@@ -2,6 +2,8 @@
 /// thuần Dart, không phụ thuộc Flutter/Firebase để có thể unit-test độc lập.
 library;
 
+import 'report_period_parser.dart';
+
 class VnText {
   VnText._();
 
@@ -170,9 +172,6 @@ class VnRelativeDateResolver {
   static DateTime mondayOf(DateTime d) =>
       _day(d).subtract(Duration(days: d.weekday - 1));
 
-  static DateTime _endOfDay(DateTime d) =>
-      DateTime(d.year, d.month, d.day, 23, 59, 59);
-
   /// 0 = Thứ 2 ... 6 = Chủ nhật; null nếu không nêu thứ.
   static int? _weekdayIndex(String folded) {
     if (RegExp(r'\bchu nhat\b|\bcn\b').hasMatch(folded)) return 6;
@@ -258,44 +257,15 @@ class VnRelativeDateResolver {
     return DateTime(day.year, day.month, day.day, hour, minute);
   }
 
-  /// Khoảng thời gian cho câu hỏi thống kê ("tuần trước tiêu bao nhiêu").
-  /// "tuần trước" = tuần lịch trước (Thứ 2 → Chủ nhật).
+  /// Khoảng thời gian cho câu hỏi thống kê ("tuần trước tiêu bao nhiêu",
+  /// "tháng 12 năm 2026", "tháng 12", "năm 2026"...).
   static VnDateRange? resolveRange(String text, DateTime now) {
-    final f = VnText.fold(text);
-    final today = _day(now);
-    final nDays = RegExp(r'\b(\d{1,3}) ngay (qua|gan day|vua roi)\b').firstMatch(f);
-    if (nDays != null) {
-      final n = int.parse(nDays.group(1)!);
-      return VnDateRange(today.subtract(Duration(days: n - 1)), _endOfDay(today));
-    }
-    if (RegExp(r'\btuan truoc\b').hasMatch(f)) {
-      final from = mondayOf(now).subtract(const Duration(days: 7));
-      return VnDateRange(from, _endOfDay(from.add(const Duration(days: 6))));
-    }
-    if (RegExp(r'\btuan nay\b').hasMatch(f)) {
-      return VnDateRange(mondayOf(now), _endOfDay(today));
-    }
-    if (RegExp(r'\bthang truoc\b').hasMatch(f)) {
-      final from = DateTime(now.year, now.month - 1, 1);
-      return VnDateRange(from, _endOfDay(DateTime(now.year, now.month, 0)));
-    }
-    if (RegExp(r'\bthang nay\b').hasMatch(f)) {
-      return VnDateRange(DateTime(now.year, now.month, 1), _endOfDay(today));
-    }
-    if (RegExp(r'\bnam nay\b').hasMatch(f)) {
-      return VnDateRange(DateTime(now.year, 1, 1), _endOfDay(today));
-    }
-    if (RegExp(r'\b(hom|bua) kia\b').hasMatch(f)) {
-      final d = today.subtract(const Duration(days: 2));
-      return VnDateRange(d, _endOfDay(d));
-    }
-    if (RegExp(r'\b(hom|bua) qua\b').hasMatch(f)) {
-      final d = today.subtract(const Duration(days: 1));
-      return VnDateRange(d, _endOfDay(d));
-    }
-    if (RegExp(r'\b(hom|bua) nay\b').hasMatch(f)) {
-      return VnDateRange(today, _endOfDay(today));
-    }
-    return null;
+    final parsed = ReportPeriodParser.parse(text, now: now);
+    if (!parsed.isResolved) return null;
+    final end = parsed.end!;
+    return VnDateRange(
+      parsed.start!,
+      DateTime(end.year, end.month, end.day, 23, 59, 59),
+    );
   }
 }

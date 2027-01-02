@@ -1,6 +1,8 @@
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import '../../core/session/session_manager.dart';
 import '../../data/repositories/transaction_repository.dart';
-import '../../models/transaction_model.dart';
+import '../../models/financial_report.dart';
 import '../../utils/currency_format_utils.dart';
 import '../../utils/page_transitions.dart';
 import '../../modules/transaction/add_transaction_screen.dart';
@@ -23,6 +25,10 @@ import '../../features/group_expense/presentation/screens/group_list_screen.dart
 import 'theme_service.dart';
 import 'language_service.dart';
 import 'ai_financial_context_service.dart';
+import 'ai_nlu/report_period_parser.dart';
+import 'financial_report_builder.dart';
+import 'financial_report_loader.dart';
+import 'report_export_service.dart';
 
 class SpendingReportResult {
   final String periodText;
@@ -31,6 +37,12 @@ class SpendingReportResult {
   final int transactionCount;
   final Map<String, double> topCategories;
   final String summaryText;
+  final DateTime? periodStart;
+  final DateTime? periodEnd;
+  final String? rangeDisplay;
+  final bool isEmptyPeriod;
+  final FinancialReport? canonicalReport;
+  final ReportExportFormat? requestedExportFormat;
 
   SpendingReportResult({
     required this.periodText,
@@ -39,6 +51,12 @@ class SpendingReportResult {
     required this.transactionCount,
     required this.topCategories,
     required this.summaryText,
+    this.periodStart,
+    this.periodEnd,
+    this.rangeDisplay,
+    this.isEmptyPeriod = false,
+    this.canonicalReport,
+    this.requestedExportFormat,
   });
 
   double get netBalance => totalIncome - totalExpense;
@@ -79,7 +97,12 @@ class AiActionHandler {
   AiActionHandler._internal();
 
   /// Điều hướng trực tiếp đến bất kỳ màn hình nào trong ứng dụng theo lệnh của người dùng
-  Future<void> navigateToScreen(BuildContext context, String target) async {
+  Future<void> navigateToScreen(
+    BuildContext context,
+    String target, {
+    DateTimeRange? exportDateRange,
+    ReportExportFormat? exportFormat,
+  }) async {
     Widget? screen;
     switch (target) {
       case 'addTransaction':
@@ -108,7 +131,10 @@ class AiActionHandler {
         screen = const BudgetAndGoalsScreen();
         break;
       case 'exportReport':
-        screen = const ExportReportScreen();
+        screen = ExportReportScreen(
+          initialCustomRange: exportDateRange,
+          initialFormat: exportFormat,
+        );
         break;
       case 'receiptGallery':
         screen = const TransactionGalleryScreen();
@@ -258,100 +284,190 @@ class AiActionHandler {
     }
   }
 
-  /// Tạo báo cáo chi tiêu thời gian thực từ kho dữ liệu SQLite/Firestore
-  Future<SpendingReportResult> generateSpendingReport(String period) async {
-    final repo = TransactionRepository();
-    final allTxs = await repo.getAllTransactions();
-    final now = DateTime.now();
+  /// Tạo báo cáo tài chính chuẩn hóa từ [FinancialReportLoader] / [FinancialReportBuilder]
+  /// theo kỳ được parse tất định bằng [ReportPeriodParser] (không để LLM đoán kỳ hay tự tính).
+  Future<SpendingReportResult> generateSpendingReport(
+    String period, {
+    String? rawQuery,
+    DateTime? now,
+    FinancialReportLoader? reportLoader,
+    ReportExportFormat? requestedExportFormat,
+    bool isExportRequest = false,
+  }) async {
+    final current = now ?? DateTime.now();
 
-    List<TransactionModel> filtered = [];
-    String periodText = 'hôm nay';
-
-    final p = period.toLowerCase();
-    if (p.contains('hôm nay') || p.contains('today')) {
-      periodText = 'Hôm nay (${now.day}/${now.month})';
-      filtered = allTxs
-          .where(
-            (tx) =>
-                tx.date.year == now.year &&
-                tx.date.month == now.month &&
-                tx.date.day == now.day,
-          )
-          .toList();
-    } else if (p.contains('hôm qua') || p.contains('yesterday')) {
-      final yesterday = now.subtract(const Duration(days: 1));
-      periodText = 'Hôm qua (${yesterday.day}/${yesterday.month})';
-      filtered = allTxs
-          .where(
-            (tx) =>
-                tx.date.year == yesterday.year &&
-                tx.date.month == yesterday.month &&
-                tx.date.day == yesterday.day,
-          )
-          .toList();
-    } else if (p.contains('tuần') || p.contains('week')) {
-      periodText = 'Tuần này';
-      final startOfWeek = now.subtract(Duration(days: now.weekday - 1));
-      final cleanStart = DateTime(
-        startOfWeek.year,
-        startOfWeek.month,
-        startOfWeek.day,
-      );
-      filtered = allTxs.where((tx) => !tx.date.isBefore(cleanStart)).toList();
-    } else if (p.contains('năm') || p.contains('year')) {
-      periodText = 'Năm ${now.year}';
-      filtered = allTxs.where((tx) => tx.date.year == now.year).toList();
-    } else {
-      // Mặc định là tháng này
-      periodText = 'Tháng ${now.month}/${now.year}';
-      filtered = allTxs
-          .where((tx) => tx.date.year == now.year && tx.date.month == now.month)
-          .toList();
+    var parsed = rawQuery != null
+        ? ReportPeriodParser.parse(rawQuery, now: current)
+        : ParsedReportPeriod.notSpecified;
+    if (parsed.isNotSpecified) {
+      parsed = ReportPeriodParser.parse(period, now: current);
     }
 
-    // Lọc bỏ giao dịch chuyển ví và tiết kiệm mục tiêu để báo cáo thu/chi chính xác
-    filtered = filtered
-        .where((tx) => !tx.isTransfer && !tx.isSavingsGoal)
-        .toList();
+    if (parsed.isUnsupported) {
+      return SpendingReportResult(
+        periodText: 'Kỳ chưa hỗ trợ',
+        totalExpense: 0,
+        totalIncome: 0,
+        transactionCount: 0,
+        topCategories: const {},
+        summaryText: parsed.clarifyMessage!,
+        isEmptyPeriod: true,
+        requestedExportFormat: requestedExportFormat,
+      );
+    }
 
-    double expense = 0;
-    double income = 0;
-    final Map<String, double> categorySums = {};
+    if (!parsed.isResolved) {
+      // Chỉ mặc định tháng hiện tại khi người dùng hoàn toàn không nêu kỳ nào.
+      parsed = ReportPeriodParser.parse('tháng này', now: current);
+    }
 
-    for (var tx in filtered) {
-      if (tx.type == 'income') {
-        income += tx.amount;
-      } else {
-        expense += tx.amount;
-        categorySums[tx.category] =
-            (categorySums[tx.category] ?? 0) + tx.amount;
+    final start = parsed.start!;
+    final end = parsed.end!;
+    final rangeDisplay = parsed.rangeDisplay;
+
+    final FinancialReport report;
+    if (reportLoader != null) {
+      report = await reportLoader.loadRange(
+        start: start,
+        end: end,
+        now: current,
+      );
+    } else if (SessionManager.instance.uidOrNull != null) {
+      report = await FinancialReportLoader().loadRange(
+        start: start,
+        end: end,
+        now: current,
+      );
+    } else {
+      // Chỉ fallback rỗng trong môi trường unit test chưa kích hoạt phiên (không thay bằng tháng khác).
+      report = FinancialReportBuilder.build(
+        transactions: const [],
+        start: start,
+        end: end,
+        now: current,
+      );
+    }
+
+    final expense = report.summary.totalExpense;
+    final income = report.summary.totalIncome;
+    final txCount = report.summary.operatingTransactionCount;
+    final isEmpty = txCount == 0 && expense == 0 && income == 0;
+
+    final top3 = <String, double>{
+      for (final item in report.categories.expenseCategories.take(3))
+        item.category: item.amount,
+    };
+
+    final isMultiMonth =
+        start.year != end.year || start.month != end.month;
+    final isQuarterlySingleMonthOngoing =
+        parsed.kind == ReportPeriodKind.quarter && !isMultiMonth;
+
+    final sb = StringBuffer();
+    if (isEmpty) {
+      sb.writeln('📊 **Báo cáo tài chính ${parsed.label}** ($rangeDisplay):');
+      sb.writeln(
+        'Chưa có giao dịch thu/chi nào trong khoảng ngày **$rangeDisplay**.',
+      );
+      if (isMultiMonth) {
+        sb.writeln(
+          '• Lưu ý ngân sách: Ngân sách đang thiết lập theo từng tháng nên không so sánh với tổng chi nhiều tháng (phần ngân sách đã được bỏ qua).',
+        );
+      }
+      if (isExportRequest) {
+        final fmtLabel = requestedExportFormat?.label ?? 'PDF/Excel/CSV/JSON';
+        sb.writeln(
+          '• Bạn vẫn có thể xuất file báo cáo trống ($fmtLabel) cho đúng khoảng ngày **$rangeDisplay** ở nút bên dưới.',
+        );
+      }
+    } else {
+      sb.writeln('📊 **Báo cáo tài chính ${parsed.label}** ($rangeDisplay):');
+      sb.writeln('• Khoảng ngày: **$rangeDisplay**');
+      sb.writeln('• Tổng thu: **${CurrencyUtils.formatCurrency(income)}**');
+      sb.writeln('• Tổng chi: **${CurrencyUtils.formatCurrency(expense)}**');
+      sb.writeln(
+        '• Dòng tiền ròng: **${CurrencyUtils.formatCurrency(report.summary.netCashFlow)}** ($txCount giao dịch)',
+      );
+      if (expense > 0 && top3.isNotEmpty) {
+        sb.writeln('• Khoản chi lớn nhất:');
+        top3.forEach((cat, amt) {
+          sb.writeln('   - $cat: ${CurrencyUtils.formatCurrency(amt)}');
+        });
+      }
+      if (isMultiMonth) {
+        sb.writeln(
+          '• Lưu ý ngân sách: Ngân sách đang thiết lập theo từng tháng nên không so sánh với tổng chi nhiều tháng (phần ngân sách đã được bỏ qua).',
+        );
+      } else if (isQuarterlySingleMonthOngoing) {
+        sb.writeln(
+          '• Lưu ý: ${parsed.label} hiện mới diễn ra trong tháng ${start.month}/${start.year} ($rangeDisplay).',
+        );
+      }
+      if (isExportRequest) {
+        final fmtLabel = requestedExportFormat?.label ?? 'PDF/Excel/CSV/JSON';
+        sb.writeln(
+          '• Bấm nút bên dưới để xuất file ($fmtLabel) cho đúng kỳ **$rangeDisplay**.',
+        );
       }
     }
 
-    // Lấy top 3 danh mục chi tiêu nhiều nhất
-    final sortedCategories = categorySums.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    final top3 = Map.fromEntries(sortedCategories.take(3));
-
-    final sb = StringBuffer();
-    sb.writeln('📊 **Báo cáo chi tiêu $periodText:**');
-    sb.writeln('• Tổng chi: **${CurrencyUtils.formatCurrency(expense)}**');
-    sb.writeln('• Tổng thu: **${CurrencyUtils.formatCurrency(income)}**');
-    if (expense > 0 && top3.isNotEmpty) {
-      sb.writeln('• Khoản chi lớn nhất:');
-      top3.forEach((cat, amt) {
-        sb.writeln('   - $cat: ${CurrencyUtils.formatCurrency(amt)}');
-      });
-    }
-
     return SpendingReportResult(
-      periodText: periodText,
+      periodText: parsed.label,
       totalExpense: expense,
       totalIncome: income,
-      transactionCount: filtered.length,
+      transactionCount: txCount,
       topCategories: top3,
       summaryText: sb.toString().trim(),
+      periodStart: report.metadata.periodStart,
+      periodEnd: report.metadata.periodEnd,
+      rangeDisplay: rangeDisplay,
+      isEmptyPeriod: isEmpty,
+      canonicalReport: report,
+      requestedExportFormat: requestedExportFormat,
     );
+  }
+
+  /// Tạo bytes và tên file xuất chuẩn hóa trực tiếp từ [FinancialReportLoader] +
+  /// [ReportExportService] cho đúng kỳ được parse từ [query].
+  Future<({FinancialReport report, Uint8List bytes, String fileName})>
+  exportCanonicalReportForPeriod({
+    required String query,
+    required ReportExportFormat format,
+    DateTime? now,
+    FinancialReportLoader? reportLoader,
+    ReportExportService? exportService,
+    String locale = 'vi',
+  }) async {
+    final current = now ?? DateTime.now();
+    final parsed = ReportPeriodParser.parse(query, now: current);
+    if (parsed.isUnsupported) {
+      throw UnsupportedError(parsed.clarifyMessage!);
+    }
+    if (!parsed.isResolved) {
+      throw ArgumentError(
+        'Không xác định được kỳ báo cáo từ yêu cầu: "$query".',
+      );
+    }
+
+    final loader = reportLoader ?? FinancialReportLoader();
+    final exporter = exportService ?? ReportExportService();
+
+    final report = await loader.loadRange(
+      start: parsed.start!,
+      end: parsed.end!,
+      now: current,
+    );
+    final bytes = await exporter.buildReportBytes(
+      report,
+      format: format,
+      locale: locale,
+    );
+    final fileName = exporter.buildCanonicalFileName(
+      format: format,
+      start: report.metadata.periodStart,
+      end: report.metadata.periodEnd,
+    );
+    return (report: report, bytes: bytes, fileName: fileName);
   }
 
   /// Kiểm tra các yêu cầu liên quan đến bảo mật / quyền riêng tư nhạy cảm

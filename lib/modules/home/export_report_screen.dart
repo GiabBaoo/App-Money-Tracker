@@ -44,6 +44,8 @@ class ExportReportScreen extends StatefulWidget {
     this.shareFileHandler,
     this.previewPdfHandler,
     this.nowProvider,
+    this.initialCustomRange,
+    this.initialFormat,
   });
 
   final FinancialReportLoader? reportLoader;
@@ -53,6 +55,8 @@ class ExportReportScreen extends StatefulWidget {
   final ShareReportFileCallback? shareFileHandler;
   final PreviewPdfCallback? previewPdfHandler;
   final DateTime Function()? nowProvider;
+  final DateTimeRange? initialCustomRange;
+  final ReportExportFormat? initialFormat;
 
   @override
   State<ExportReportScreen> createState() => _ExportReportScreenState();
@@ -95,6 +99,18 @@ class _ExportReportScreenState extends State<ExportReportScreen> {
   DateTimeRange? _customDateRange;
   bool _isLoading = false;
   bool _isExportSheetOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialCustomRange != null) {
+      _selectedDateRange = 'Tùy chỉnh';
+      _customDateRange = widget.initialCustomRange;
+    }
+    if (widget.initialFormat != null) {
+      _selectedFormat = widget.initialFormat!;
+    }
+  }
 
   String _fmtDate(DateTime date) {
     final d = date.day.toString().padLeft(2, '0');

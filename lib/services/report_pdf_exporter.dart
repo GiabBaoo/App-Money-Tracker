@@ -270,6 +270,17 @@ class ReportPdfExporter {
               t: t,
               fonts: fonts,
             ),
+          ] else if (report.metadata.periodStart.year !=
+                  report.metadata.periodEnd.year ||
+              report.metadata.periodStart.month !=
+                  report.metadata.periodEnd.month) ...[
+            pw.SizedBox(height: 12),
+            _buildEmptyCallout(
+              isEn
+                  ? 'Note: Monthly budgets are omitted for multi-month periods and are not compared against multi-month totals.'
+                  : 'Lưu ý: Ngân sách tháng không áp dụng cho kỳ nhiều tháng và đã được bỏ qua trong báo cáo này.',
+              fonts,
+            ),
           ],
 
           // ── 6. MỤC TIÊU TÀI CHÍNH (chỉ hiển thị khi có mục tiêu) ──

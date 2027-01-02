@@ -23,6 +23,9 @@ import 'ai_nlu/ai_prompt_context.dart';
 import 'ai_nlu/ai_prompt_context_loader.dart';
 import 'ai_nlu/ai_structured_response.dart';
 import 'ai_nlu/ai_system_prompt_builder.dart';
+import 'ai_nlu/report_period_parser.dart';
+import 'ai_nlu/vn_normalizer.dart';
+import 'financial_report_loader.dart';
 
 enum AiActionType {
   recordTransaction,
@@ -176,6 +179,7 @@ class AiParsedResult {
   final String? navigationTarget; // Target screen ID
   final bool needsAmount;
   final String? securityMessage;
+  final SpendingReportResult? spendingReport;
   final FinancialAdviceResult? financialAdvice;
   final BankSmsParseResult? bankSmsResult;
   final GroupBillSplitResult? splitBillResult;
@@ -209,6 +213,7 @@ class AiParsedResult {
     this.navigationTarget,
     this.needsAmount = false,
     this.securityMessage,
+    this.spendingReport,
     this.financialAdvice,
     this.bankSmsResult,
     this.splitBillResult,
@@ -285,9 +290,13 @@ class GeminiAiService {
   Future<String> Function()? _financialContextProviderForTesting;
   Future<AiPromptContext> Function(DateTime now)?
   _promptContextProviderForTesting;
+  DateTime Function()? _nowProviderForTesting;
+  FinancialReportLoader? _reportLoaderForTesting;
 
   bool get _isOnline =>
       _isOnlineProviderForTesting?.call() ?? ConnectivityService().isOnline;
+
+  DateTime get _now => _nowProviderForTesting?.call() ?? DateTime.now();
 
   @visibleForTesting
   void setHttpClientForTesting(http.Client? client) {
@@ -306,6 +315,15 @@ class GeminiAiService {
   }) {
     _financialContextProviderForTesting = financialContextProvider;
     _promptContextProviderForTesting = promptContextProvider;
+  }
+
+  @visibleForTesting
+  void setReportEnvironmentForTesting({
+    DateTime Function()? nowProvider,
+    FinancialReportLoader? reportLoader,
+  }) {
+    _nowProviderForTesting = nowProvider;
+    _reportLoaderForTesting = reportLoader;
   }
 
   /// Tạo URI chuẩn cho Gemini `generateContent` — TUYỆT ĐỐI không chứa API key ở query string.
@@ -810,6 +828,20 @@ class GeminiAiService {
       );
     }
 
+    // 3b. BÁO CÁO TÀI CHÍNH, XUẤT BÁO CÁO & TRA CỨU CHI TIÊU THEO KỲ (TẤT ĐỊNH, KHÔNG ĐỂ LLM ĐOÁN)
+    final deterministicReportRes = await tryHandleDeterministicReportOrQuery(
+      trimmed,
+      nowOverride: _now,
+      reportLoaderOverride: _reportLoaderForTesting,
+    );
+    if (deterministicReportRes != null) {
+      if (_isSameSession(startUid, startEpoch)) {
+        addToHistory('user', trimmed);
+        addToHistory('model', deterministicReportRes.aiReply);
+      }
+      return deterministicReportRes;
+    }
+
     // 4. TÍNH TOÁN NGỮ CẢNH TÀI CHÍNH & THẺ THỐNG KÊ CHUYÊN SÂU
     SafeDailySpendResult? attachedSafeDaily;
     MonthEndForecastResult? attachedForecast;
@@ -1128,6 +1160,182 @@ class GeminiAiService {
       addToHistory('model', offlineOutput.aiReply);
     }
     return offlineOutput;
+  }
+
+  /// Xử lý tất định bằng code cục bộ (không gọi LLM) cho các yêu cầu:
+  /// - Xuất báo cáo tài chính theo kỳ (VD: "xuất báo cáo tài chính tháng 12 năm 2026")
+  /// - Xem báo cáo tài chính/chi tiêu theo kỳ (VD: "báo cáo tháng 12", "báo cáo năm 2026")
+  /// - Hỏi chi tiêu theo kỳ (VD: "tháng 12 tôi chi bao nhiêu", "tháng trước tiêu bao nhiêu")
+  ///
+  /// Số liệu luôn lấy trực tiếp từ [FinancialReportLoader] / [FinancialReportBuilder].
+  Future<AiParsedResult?> tryHandleDeterministicReportOrQuery(
+    String trimmed, {
+    DateTime? nowOverride,
+    FinancialReportLoader? reportLoaderOverride,
+  }) async {
+    final folded = VnText.fold(trimmed).replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (folded.isEmpty) return null;
+
+    final current = nowOverride ?? _now;
+    final loader = reportLoaderOverride ?? _reportLoaderForTesting;
+
+    final isExportPhrase =
+        folded.contains('xuat bao cao') ||
+        folded.contains('xuat file') ||
+        folded.contains('xuat excel') ||
+        folded.contains('xuat pdf') ||
+        folded.contains('xuat csv') ||
+        folded.contains('xuat json') ||
+        folded.contains('tai bao cao') ||
+        folded.contains('export report');
+
+    final isReportPhrase =
+        folded.contains('bao cao tai chinh') ||
+        folded.contains('bao cao chi tieu') ||
+        folded.contains('bao cao thu chi') ||
+        folded.contains('bao cao thang') ||
+        folded.contains('bao cao nam') ||
+        folded.contains('bao cao tuan') ||
+        folded.contains('bao cao hom') ||
+        folded.contains('bao cao quy') ||
+        RegExp(r'\bbao cao q[0-9]').hasMatch(folded) ||
+        folded.startsWith('bao cao') ||
+        folded.contains('xem bao cao');
+
+    final isSpendingQuestion =
+        folded.contains('chi bao nhieu') ||
+        folded.contains('tieu bao nhieu') ||
+        RegExp(r'\bda (?:chi|tieu)\b').hasMatch(folded) ||
+        RegExp(r'\b(?:chi|tieu) het\b').hasMatch(folded) ||
+        folded.contains('muc chi tieu') ||
+        folded.contains('tieu nhung gi') ||
+        folded.contains('viec nao nhieu nhat') ||
+        folded.contains('cho cai gi nhieu nhat') ||
+        folded.contains('khoan chi lon nhat') ||
+        folded.contains('chi nhieu nhat') ||
+        (folded.contains('chi tieu') &&
+            (folded.contains('nhieu nhat') ||
+                folded.contains('nhu the nao') ||
+                folded.contains('bao nhieu') ||
+                folded.contains('viec nao')));
+
+    if (!isExportPhrase && !isReportPhrase && !isSpendingQuestion) {
+      return null;
+    }
+
+    // Câu ghi giao dịch có số tiền (VD: "đóng học phí quý 4 5 triệu", "đã chi học phí quý 4 5 triệu")
+    // không được hiểu nhầm thành câu hỏi tra cứu chi tiêu.
+    final hasExplicitAmount = VnAmountParser.extractAll(trimmed).isNotEmpty;
+    final hasQuestionCue =
+        folded.contains('bao nhieu') ||
+        folded.contains('nhieu nhat') ||
+        folded.contains('lon nhat') ||
+        folded.contains('nhung gi') ||
+        folded.contains('nhu the nao') ||
+        folded.contains('viec nao') ||
+        folded.contains('cai gi') ||
+        folded.contains('muc chi tieu') ||
+        folded.contains('tong chi') ||
+        trimmed.contains('?');
+    if (!isExportPhrase &&
+        !isReportPhrase &&
+        hasExplicitAmount &&
+        !hasQuestionCue) {
+      return null;
+    }
+
+    final parsedPeriod = ReportPeriodParser.parse(trimmed, now: current);
+
+    // 1. Yêu cầu xuất báo cáo (VD: "xuất báo cáo tài chính tháng 12 năm 2026")
+    if (isExportPhrase) {
+      if (parsedPeriod.isNotSpecified) {
+        // Giữ tương thích lệnh điều hướng ngắn không nêu kỳ (VD: "xuất excel", "xuất báo cáo").
+        return AiParsedResult(
+          aiReply:
+              'Đang mở màn hình Xuất báo cáo (PDF/Excel/CSV/JSON) cho bạn nhé! 📄',
+          transactions: [],
+          actionType: AiActionType.navigateScreen,
+          navigationTarget: 'exportReport',
+        );
+      }
+      if (parsedPeriod.isUnsupported) {
+        return AiParsedResult(
+          aiReply: parsedPeriod.clarifyMessage!,
+          transactions: [],
+          actionType: AiActionType.generalChat,
+        );
+      }
+      final requestedFormat = ReportPeriodParser.parseRequestedExportFormat(
+        trimmed,
+      );
+      final report = await AiActionHandler().generateSpendingReport(
+        parsedPeriod.canonicalPeriodKey,
+        rawQuery: trimmed,
+        now: current,
+        reportLoader: loader,
+        requestedExportFormat: requestedFormat,
+        isExportRequest: true,
+      );
+      return AiParsedResult(
+        aiReply: report.summaryText,
+        transactions: [],
+        actionType: AiActionType.spendingReport,
+        reportPeriod: parsedPeriod.canonicalPeriodKey,
+        navigationTarget: 'exportReport',
+        spendingReport: report,
+      );
+    }
+
+    // 2. Yêu cầu xem báo cáo tài chính/chi tiêu theo kỳ
+    if (isReportPhrase) {
+      if (parsedPeriod.isUnsupported) {
+        return AiParsedResult(
+          aiReply: parsedPeriod.clarifyMessage!,
+          transactions: [],
+          actionType: AiActionType.generalChat,
+        );
+      }
+      final effectivePeriod = parsedPeriod.isResolved
+          ? parsedPeriod
+          : ReportPeriodParser.parse('tháng này', now: current);
+      final report = await AiActionHandler().generateSpendingReport(
+        effectivePeriod.canonicalPeriodKey,
+        rawQuery: parsedPeriod.isResolved ? trimmed : 'tháng này',
+        now: current,
+        reportLoader: loader,
+      );
+      return AiParsedResult(
+        aiReply: report.summaryText,
+        transactions: [],
+        actionType: AiActionType.spendingReport,
+        reportPeriod: effectivePeriod.canonicalPeriodKey,
+        spendingReport: report,
+      );
+    }
+
+    // 3. Câu hỏi chi tiêu theo kỳ (VD: "tháng 12 tôi chi bao nhiêu")
+    if (isSpendingQuestion) {
+      if (parsedPeriod.isUnsupported) {
+        return AiParsedResult(
+          aiReply: parsedPeriod.clarifyMessage!,
+          transactions: [],
+          actionType: AiActionType.generalChat,
+        );
+      }
+      final queryRes = await FinancialAdvisorService().queryPersonalSpending(
+        trimmed,
+        now: current,
+        reportLoader: loader,
+      );
+      return AiParsedResult(
+        aiReply: queryRes.answerText,
+        transactions: [],
+        actionType: AiActionType.spendingQuery,
+        spendingQueryResult: queryRes,
+      );
+    }
+
+    return null;
   }
 
   /// Hỗ trợ xử lý ngoại tuyến toàn diện cho Local AI Engine
@@ -1481,21 +1689,23 @@ class GeminiAiService {
     // 3. Báo cáo chi tiêu
     if (lower.contains('báo cáo') ||
         lower.contains('tiêu bao nhiêu') ||
+        lower.contains('chi bao nhiêu') ||
         lower.contains('hôm nay tiêu') ||
         lower.contains('tháng này tiêu')) {
-      String period = 'today';
-      if (lower.contains('tháng')) {
-        period = 'month';
-      } else if (lower.contains('tuần')) {
-        period = 'week';
-      } else if (lower.contains('năm')) {
-        period = 'year';
+      final parsed = ReportPeriodParser.parse(text, now: _now);
+      if (parsed.isUnsupported) {
+        return AiParsedResult(
+          aiReply: parsed.clarifyMessage!,
+          transactions: [],
+          actionType: AiActionType.generalChat,
+        );
       }
+      final periodKey = parsed.isResolved ? parsed.canonicalPeriodKey : 'month';
       return AiParsedResult(
         aiReply: 'Đang tổng hợp báo cáo chi tiêu cho bạn...',
         transactions: [],
         actionType: AiActionType.spendingReport,
-        reportPeriod: period,
+        reportPeriod: periodKey,
       );
     }
 

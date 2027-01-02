@@ -263,6 +263,13 @@ class LocalQwenService {
       return AiParsedResult.error('Vui lòng nhập nội dung.');
     }
 
+    // 0. Báo cáo tài chính / xuất báo cáo / hỏi chi tiêu theo kỳ xử lý tất định từ FinancialReportLoader
+    final deterministicRes = await GeminiAiService()
+        .tryHandleDeterministicReportOrQuery(trimmed);
+    if (deterministicRes != null) {
+      return deterministicRes;
+    }
+
     // 1. Thử gửi tới Local Qwen Endpoint nếu có thể kết nối
     final qwenRes = await queryLocalQwen(
       trimmed,

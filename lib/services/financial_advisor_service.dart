@@ -1,8 +1,13 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import '../core/session/session_manager.dart';
 import '../data/repositories/transaction_repository.dart';
 import '../data/repositories/budget_repository.dart';
 import '../data/repositories/wallet_repository.dart';
+import '../models/financial_report.dart';
+import 'ai_nlu/report_period_parser.dart';
+import 'financial_report_builder.dart';
+import 'financial_report_loader.dart';
 import '../models/transaction_model.dart';
 import 'financial_calculation_service.dart';
 import '../models/goal_model.dart';
@@ -629,98 +634,59 @@ class FinancialAdvisorService {
   // ════════════════════════════════════════════════════════════════════════════
 
   Future<PersonalSpendingQueryResult> queryPersonalSpending(
-    String query,
-  ) async {
+    String query, {
+    DateTime? now,
+    FinancialReportLoader? reportLoader,
+  }) async {
     final lower = query.toLowerCase();
-    final now = DateTime.now();
+    final current = now ?? DateTime.now();
 
-    DateTime startDate;
-    DateTime endDate = DateTime(now.year, now.month, now.day, 23, 59, 59);
-    String periodText = 'trong tháng này';
-    int? customDays;
-
-    // 1. Nhận diện các khoảng thời gian tùy biến: "3 ngày qua", "5 ngày gần đây", "7 ngày trước"...
-    final daysMatch = RegExp(
-      r'(\d+)\s+ngày\s+(?:qua|gần\s+đây|trước)',
-      caseSensitive: false,
-    ).firstMatch(lower);
-    if (daysMatch != null) {
-      customDays = int.tryParse(daysMatch.group(1)!);
-    } else if (lower.contains('vài ngày qua') ||
-        lower.contains('mấy ngày qua') ||
-        lower.contains('mấy ngày nay')) {
-      customDays = 3;
+    // 1. Parse kỳ báo cáo tất định bằng ReportPeriodParser (không để LLM đoán, không âm thầm rơi về tháng hiện tại).
+    var parsed = ReportPeriodParser.parse(query, now: current);
+    if (parsed.isUnsupported) {
+      return PersonalSpendingQueryResult(
+        queryText: query,
+        totalAmount: 0.0,
+        transactionCount: 0,
+        periodDescription: 'Kỳ chưa hỗ trợ',
+        relevantTransactions: const [],
+        answerText: parsed.clarifyMessage!,
+      );
     }
 
-    if (customDays != null && customDays > 0) {
-      startDate = DateTime(
-        now.year,
-        now.month,
-        now.day,
-      ).subtract(Duration(days: customDays - 1));
-      periodText = '$customDays ngày qua';
-    } else if (lower.contains('hôm nay') || lower.contains('hom nay')) {
-      startDate = DateTime(now.year, now.month, now.day);
-      periodText = 'hôm nay';
-    } else if (lower.contains('hôm qua') || lower.contains('hom qua')) {
-      final yesterday = now.subtract(const Duration(days: 1));
-      startDate = DateTime(yesterday.year, yesterday.month, yesterday.day);
-      endDate = DateTime(
-        yesterday.year,
-        yesterday.month,
-        yesterday.day,
-        23,
-        59,
-        59,
+    if (!parsed.isResolved) {
+      parsed = ReportPeriodParser.parse('tháng này', now: current);
+    }
+
+    final startDate = parsed.start!;
+    final endDate = parsed.end!;
+    final periodText = parsed.label;
+    final rangeDisplay = parsed.rangeDisplay;
+    final customDays = parsed.rollingDays;
+
+    final FinancialReport report;
+    if (reportLoader != null) {
+      report = await reportLoader.loadRange(
+        start: startDate,
+        end: endDate,
+        now: current,
       );
-      periodText = 'hôm qua';
-    } else if (lower.contains('tuần này') || lower.contains('tuan nay')) {
-      startDate = now.subtract(Duration(days: now.weekday - 1));
-      startDate = DateTime(startDate.year, startDate.month, startDate.day);
-      periodText = 'tuần này';
-    } else if (lower.contains('tuần trước') || lower.contains('tuan truoc')) {
-      final lastWeek = now.subtract(Duration(days: now.weekday + 6));
-      startDate = DateTime(lastWeek.year, lastWeek.month, lastWeek.day);
-      final endLastWeek = startDate.add(const Duration(days: 6));
-      endDate = DateTime(
-        endLastWeek.year,
-        endLastWeek.month,
-        endLastWeek.day,
-        23,
-        59,
-        59,
+    } else if (SessionManager.instance.uidOrNull != null) {
+      report = await FinancialReportLoader().loadRange(
+        start: startDate,
+        end: endDate,
+        now: current,
       );
-      periodText = 'tuần trước';
-    } else if (lower.contains('tháng trước') || lower.contains('thang truoc')) {
-      startDate = DateTime(now.year, now.month - 1, 1);
-      final lastDayPrevMonth = DateTime(now.year, now.month, 0);
-      endDate = DateTime(
-        lastDayPrevMonth.year,
-        lastDayPrevMonth.month,
-        lastDayPrevMonth.day,
-        23,
-        59,
-        59,
-      );
-      periodText = 'tháng trước';
-    } else if (lower.contains('năm nay') || lower.contains('nam nay')) {
-      startDate = DateTime(now.year, 1, 1);
-      periodText = 'năm nay';
     } else {
-      // Mặc định tháng này
-      startDate = DateTime(now.year, now.month, 1);
-      periodText = 'tháng này';
+      report = FinancialReportBuilder.build(
+        transactions: const [],
+        start: startDate,
+        end: endDate,
+        now: current,
+      );
     }
 
-    final allTx = FinancialCalculationService.operationalOnly(await _txRepo.getAllTransactions());
-
-    // 2. Lọc theo khoảng thời gian chuẩn xác
-    var filtered = allTx.where((tx) {
-      return tx.date.isAfter(startDate.subtract(const Duration(seconds: 1))) &&
-          tx.date.isBefore(endDate.add(const Duration(seconds: 1)));
-    }).toList();
-
-    // 3. Lọc theo danh mục nếu người dùng có hỏi danh mục cụ thể
+    // 2. Lọc theo danh mục nếu người dùng hỏi danh mục cụ thể
     String? categoryFilter;
     if (lower.contains('ăn uống') ||
         lower.contains('an uong') ||
@@ -744,34 +710,49 @@ class FinancialAdvisorService {
       categoryFilter = 'Tiền điện';
     }
 
-    if (categoryFilter != null) {
+    // 3. Lấy số liệu trực tiếp từ FinancialReport chuẩn hóa (không tính lại thủ công khi không lọc danh mục).
+    final operatingExpenses = report.transactions
+        .where((tx) => tx.isOperating && tx.type == 'expense')
+        .toList();
+
+    final double totalAmount;
+    final int count;
+    final Map<String, double> catMap = {};
+    final Map<String, int> catCount = {};
+    TransactionReportItem? topTxItem;
+
+    if (categoryFilter == null) {
+      totalAmount = report.summary.totalExpense;
+      count = report.summary.expenseCount;
+      for (final c in report.categories.expenseCategories) {
+        catMap[c.category] = c.amount;
+        catCount[c.category] = c.count;
+      }
+      if (operatingExpenses.isNotEmpty) {
+        operatingExpenses.sort((a, b) => b.amount.compareTo(a.amount));
+        topTxItem = operatingExpenses.first;
+      }
+    } else {
       final filter = categoryFilter.toLowerCase();
-      filtered = filtered
+      final matched = operatingExpenses
           .where(
             (tx) =>
                 tx.category == categoryFilter ||
                 tx.description.toLowerCase().contains(filter),
           )
           .toList();
+      totalAmount = matched.fold(0.0, (sum, tx) => sum + tx.amount);
+      count = matched.length;
+      for (final tx in matched) {
+        catMap[tx.category] = (catMap[tx.category] ?? 0.0) + tx.amount;
+        catCount[tx.category] = (catCount[tx.category] ?? 0) + 1;
+      }
+      if (matched.isNotEmpty) {
+        matched.sort((a, b) => b.amount.compareTo(a.amount));
+        topTxItem = matched.first;
+      }
     }
 
-    // 4. Phân tích bóc tách các khoản chi tiêu (Expense)
-    final expenseTxs = filtered.where((tx) => tx.type == 'expense').toList();
-    final double totalAmount = expenseTxs.fold(
-      0.0,
-      (sum, tx) => sum + tx.amount,
-    );
-    final count = expenseTxs.length;
-
-    // Tổng hợp chi tiêu theo từng danh mục
-    final Map<String, double> catMap = {};
-    final Map<String, int> catCount = {};
-    for (var tx in expenseTxs) {
-      catMap[tx.category] = (catMap[tx.category] ?? 0.0) + tx.amount;
-      catCount[tx.category] = (catCount[tx.category] ?? 0) + 1;
-    }
-
-    // Sắp xếp danh mục chi nhiều nhất giảm dần
     final sortedCats = catMap.entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
 
@@ -786,27 +767,41 @@ class FinancialAdvisorService {
       topCatCount = catCount[topCat] ?? 1;
     }
 
-    // Khoản chi đơn lẻ lớn nhất
-    expenseTxs.sort((a, b) => b.amount.compareTo(a.amount));
-    final topTx = expenseTxs.isNotEmpty ? expenseTxs.first : null;
+    final topTx = topTxItem == null
+        ? null
+        : TransactionModel(
+            id: topTxItem.id,
+            uid: '',
+            type: topTxItem.type,
+            category: topTxItem.category,
+            categoryIconCode: 0,
+            amount: topTxItem.amount,
+            date: topTxItem.date,
+            time: topTxItem.time,
+            description: topTxItem.description,
+            walletId: topTxItem.walletId,
+          );
 
-    // 5. Nếu chưa có giao dịch nào trong khoảng thời gian này
-    if (expenseTxs.isEmpty) {
+    // 4. Nếu chưa có giao dịch nào trong khoảng thời gian này -> nói rõ, KHÔNG thay bằng tháng khác
+    if (count == 0 && totalAmount == 0) {
+      final catSuffix = categoryFilter != null
+          ? ' cho danh mục **$categoryFilter**'
+          : '';
       final emptyAnswer =
-          '🔍 Trong **$periodText**, bạn chưa có ghi chép chi tiêu nào trong sổ. Hãy ghi chép đều đặn để Mono giúp bạn kiểm soát và phân tích tài chính chính xác nhé! ✨';
+          '🔍 Trong **$periodText** ($rangeDisplay), bạn chưa có ghi chép chi tiêu nào$catSuffix trong sổ.';
       return PersonalSpendingQueryResult(
         queryText: query,
         totalAmount: 0.0,
         transactionCount: 0,
         periodDescription: periodText,
         categoryFilter: categoryFilter,
-        relevantTransactions: [],
+        relevantTransactions: const [],
         answerText: emptyAnswer,
         daysCount: customDays,
       );
     }
 
-    // 6. Xây dựng câu trả lời tự nhiên, sâu sắc và thông minh
+    // 5. Xây dựng câu trả lời rõ ràng kèm khoảng ngày chính xác
     final sb = StringBuffer();
     final totalFormatted = CurrencyUtils.formatCurrency(totalAmount);
 
@@ -822,12 +817,12 @@ class FinancialAdvisorService {
       final topCatFormatted = CurrencyUtils.formatCurrency(topCatAmount);
       final pctStr = topCatPct.toStringAsFixed(1);
       sb.writeln(
-        '📊 Trong **$periodText**, bạn chi tiêu nhiều nhất cho việc **$topCat** với tổng cộng **$topCatFormatted** (chiếm **$pctStr%** trên tổng chi **$totalFormatted**, gồm **$topCatCount giao dịch**).',
+        '📊 Trong **$periodText** ($rangeDisplay), bạn chi tiêu nhiều nhất cho **$topCat** với tổng cộng **$topCatFormatted** (chiếm **$pctStr%** trên tổng chi **$totalFormatted**, gồm **$topCatCount giao dịch**).',
       );
 
       if (topTx != null) {
         sb.writeln(
-          '\n• 📌 Khoản chi lớn nhất: **${CurrencyUtils.formatCurrency(topTx.amount)}** cho "${topTx.description}" ngày ${topTx.date.day}/${topTx.date.month}.',
+          '\n• 📌 Khoản chi lớn nhất: **${CurrencyUtils.formatCurrency(topTx.amount)}** cho "${topTx.description}" ngày ${topTx.date.day}/${topTx.date.month}/${topTx.date.year}.',
         );
       }
 
@@ -848,7 +843,7 @@ class FinancialAdvisorService {
           ? 'cho danh mục **$categoryFilter** '
           : '';
       sb.writeln(
-        '📊 Trong **$periodText**, tổng chi tiêu của bạn là **$totalFormatted** $catText(gồm **$count giao dịch**).',
+        '📊 Trong **$periodText** ($rangeDisplay), tổng chi tiêu của bạn là **$totalFormatted** $catText(gồm **$count giao dịch**).',
       );
       if (topCat != null) {
         sb.writeln(
@@ -863,7 +858,7 @@ class FinancialAdvisorService {
       transactionCount: count,
       periodDescription: periodText,
       categoryFilter: categoryFilter,
-      relevantTransactions: expenseTxs.take(5).toList(),
+      relevantTransactions: topTx == null ? const [] : [topTx],
       answerText: sb.toString().trim(),
       topCategory: topCat,
       topCategoryAmount: topCatAmount,
