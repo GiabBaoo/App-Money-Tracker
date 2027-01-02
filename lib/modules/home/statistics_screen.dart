@@ -15,9 +15,21 @@ import '../../widgets/staggered_list_item.dart';
 import '../../widgets/transaction_item.dart';
 import '../../services/category_style_service.dart';
 import '../../services/financial_calculation_service.dart';
+import 'financial_insights_screen.dart';
+import 'widgets/financial_insights_entry_card.dart';
 
 class StatisticsScreen extends StatefulWidget {
-  const StatisticsScreen({super.key});
+  const StatisticsScreen({
+    super.key,
+    this.transactionsStream,
+    this.financialInsightsBuilder,
+  });
+
+  /// Optional test seam for injecting transactions without SQLite.
+  final Stream<List<TransactionModel>>? transactionsStream;
+
+  /// Optional test seam for customizing destination Financial Insights screen.
+  final WidgetBuilder? financialInsightsBuilder;
 
   @override
   StatisticsScreenState createState() => StatisticsScreenState();
@@ -51,7 +63,9 @@ class StatisticsScreenState extends State<StatisticsScreen>
     super.initState();
     _scrollController = ScrollController();
     _scrollController.addListener(_onScroll);
-    _transactionStream = TransactionRepository().getTransactionsStream();
+    _transactionStream =
+        widget.transactionsStream ??
+        TransactionRepository().getTransactionsStream();
     CategoryStyleService.instance.addListener(_onCategoryStyleChanged);
   }
 
@@ -385,6 +399,22 @@ class StatisticsScreenState extends State<StatisticsScreen>
                         totalExpense,
                         savingsRate,
                         isDark,
+                      ),
+                    ),
+
+                    // 2.4.1 LỐI VÀO PHÂN TÍCH TÀI CHÍNH AI (PHASE 4.6)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: FinancialInsightsEntryCard(
+                        onTap: () {
+                          Navigator.push(
+                            context,
+                            PageTransitions.slideRight(
+                              widget.financialInsightsBuilder?.call(context) ??
+                                  const FinancialInsightsScreen(),
+                            ),
+                          );
+                        },
                       ),
                     ),
 

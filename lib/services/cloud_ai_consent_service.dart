@@ -34,8 +34,8 @@ enum CloudAiFeature {
             : 'Fallback Voice STT (Cloud Gemini)';
       case CloudAiFeature.financialInsights:
         return isVietnamese
-            ? 'Phân tích tài chính AI (Chuẩn bị)'
-            : 'AI Financial Insights (Prepared)';
+            ? 'Phân tích tài chính AI (Cloud Gemini)'
+            : 'AI Financial Insights (Cloud Gemini)';
     }
   }
 
@@ -56,8 +56,8 @@ enum CloudAiFeature {
             : 'When enabled, recorded voice audio is sent to Google Gemini for transcription when on-device speech recognition is unavailable.';
       case CloudAiFeature.financialInsights:
         return isVietnamese
-            ? 'Khi bật, số liệu tài chính tổng hợp đã ẩn danh (không gồm tên danh mục tùy chỉnh, tên mục tiêu hay giao dịch chi tiết) sẽ được phép gửi tới Google Gemini khi tính năng ra mắt. Phiên bản hiện tại chưa tự gửi yêu cầu.'
-            : 'When enabled, anonymized aggregated financial metrics (without custom category names, goal titles, or raw transactions) will be allowed for Google Gemini once launched. No requests are sent in this version.';
+            ? 'Khi bật và bạn bấm phân tích, chỉ dữ liệu tổng hợp đã ẩn danh được gửi tới Google Gemini: tổng thu/chi, phân bổ danh mục ẩn danh, chỉ số hành vi tổng hợp, ngân sách và nhãn mục tiêu ẩn danh. Không gửi danh sách giao dịch chi tiết, mã ví, mô tả giao dịch, vị trí GPS hay hình ảnh.'
+            : 'When enabled and you tap Analyze, only anonymized aggregated metrics are sent to Google Gemini: total income/expense, anonymized category shares, aggregated spending behavior, and anonymized budget/goal labels. Raw transactions, wallet IDs, descriptions, GPS locations, and images are never sent.';
     }
   }
 }
